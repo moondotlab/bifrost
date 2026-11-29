@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRelayLogQuery, formatCostBound, parseCostBound } from "./relayLogQuery";
+import { buildRelayLogQuery, formatCostBound, parseCostBound, parseTokenBound } from "./relayLogQuery";
 
 describe("buildRelayLogQuery", () => {
 	it("repeats array filters one value per param, and sends apps as one JSON array as the LLM logs do", () => {
@@ -93,5 +93,18 @@ describe("cost bound inputs", () => {
 		expect(formatCostBound(undefined)).toBe("");
 		expect(formatCostBound(0)).toBe("0");
 		expect(formatCostBound(0.004)).toBe("0.004");
+	});
+});
+
+describe("token bound inputs", () => {
+	it("parses non-negative integers and rejects decimals, blanks, text and negatives", () => {
+		expect(parseTokenBound("0")).toBe(0);
+		expect(parseTokenBound(" 42 ")).toBe(42);
+		expect(parseTokenBound("10.0")).toBe(10);
+		expect(parseTokenBound("")).toBeUndefined();
+		expect(parseTokenBound("abc")).toBeUndefined();
+		expect(parseTokenBound("-1")).toBeUndefined();
+		expect(parseTokenBound("1.5")).toBeUndefined();
+		expect(parseTokenBound("NaN")).toBeUndefined();
 	});
 });

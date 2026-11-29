@@ -76,6 +76,18 @@ export function parseCostBound(raw: string): number | undefined {
 	return n;
 }
 
+/**
+ * Token bounds are integer counts and the logs API parses them with strconv.Atoi,
+ * so a decimal must be rejected here instead of being sent and silently ignored.
+ */
+export function parseTokenBound(raw: string): number | undefined {
+	const trimmed = raw.trim();
+	if (trimmed === "") return undefined;
+	const n = Number(trimmed);
+	if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return undefined;
+	return n;
+}
+
 /** Text for a cost bound input: an unset bound is an empty field. */
 export function formatCostBound(value: number | undefined): string {
 	return value === undefined || !Number.isFinite(value) ? "" : String(value);
