@@ -23,7 +23,7 @@ import {
 	LEGACY_COMPLEXITY_TIER_VALUES,
 } from "@/lib/types/complexityRouter";
 import { useGetModelRoutersQuery } from "@/lib/store/apis/governanceApi";
-import { formatCostBound, parseCostBound } from "@/lib/utils/relayLogQuery";
+import { formatCostBound, parseCostBound, parseTokenBound } from "@/lib/utils/relayLogQuery";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
@@ -1554,6 +1554,7 @@ function NumberRangeFilter({
 	minLabel,
 	maxLabel,
 	testIdPrefix,
+	parseBound,
 }: {
 	filters: LogFilters;
 	onFiltersChange: (filters: LogFilters) => void;
@@ -1562,6 +1563,7 @@ function NumberRangeFilter({
 	minLabel: string;
 	maxLabel: string;
 	testIdPrefix: string;
+	parseBound: (raw: string) => number | undefined;
 }) {
 	const minValue = filters[minKey];
 	const maxValue = filters[maxKey];
@@ -1573,7 +1575,10 @@ function NumberRangeFilter({
 	useEffect(() => setMaxText(formatCostBound(maxValue)), [maxValue]);
 
 	const commit = (key: "min_cost" | "max_cost" | "min_tokens" | "max_tokens", raw: string) => {
-		const next = parseCostBound(raw);
+		const next = parseBound(raw);
+		const formatted = formatCostBound(next);
+		if (key === minKey) setMinText(formatted);
+		else setMaxText(formatted);
 		if (next === filters[key]) return;
 		onFiltersChange({ ...filters, [key]: next });
 	};
@@ -1636,6 +1641,7 @@ function CostFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 				minLabel={t("filters.minCost")}
 				maxLabel={t("filters.maxCost")}
 				testIdPrefix="logs-cost-filter"
+				parseBound={parseCostBound}
 			/>
 			<CheckboxFilterItem
 				label={t("filters.showMissingCostOnly")}
@@ -1664,6 +1670,7 @@ function TokensFilter({ filters, onFiltersChange, defaultOpen }: FilterComponent
 				minLabel={t("filters.minTokens")}
 				maxLabel={t("filters.maxTokens")}
 				testIdPrefix="logs-tokens-filter"
+				parseBound={parseTokenBound}
 			/>
 		</FilterSection>
 	);
