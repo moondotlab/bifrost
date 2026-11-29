@@ -46,6 +46,30 @@ func dropLearnedParams(ctx *schemas.BifrostContext, req *schemas.BifrostRequest,
 	if hadPrefill {
 		ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, prefill)
 	}
+	return append(dropped, dropLearnedTokenCapParams(req, learned)...)
+}
+
+// dropLearnedTokenCapParams drops the exact token-cap spelling an upstream proved
+// unsupported. dropUnsupportedParams keeps a cap when any of its spellings is
+// "supported" for catalog compatibility; that aliasing must not preserve a field
+// the provider already rejected.
+func dropLearnedTokenCapParams(req *schemas.BifrostRequest, learned map[string]bool) []string {
+	if req == nil {
+		return nil
+	}
+	var dropped []string
+	if req.ChatRequest != nil && req.ChatRequest.Params != nil && learned["max_completion_tokens"] && req.ChatRequest.Params.MaxCompletionTokens != nil {
+		req.ChatRequest.Params.MaxCompletionTokens = nil
+		dropped = append(dropped, "max_completion_tokens")
+	}
+	if req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil && learned["max_output_tokens"] && req.ResponsesRequest.Params.MaxOutputTokens != nil {
+		req.ResponsesRequest.Params.MaxOutputTokens = nil
+		dropped = append(dropped, "max_output_tokens")
+	}
+	if req.TextCompletionRequest != nil && req.TextCompletionRequest.Params != nil && learned["max_tokens"] && req.TextCompletionRequest.Params.MaxTokens != nil {
+		req.TextCompletionRequest.Params.MaxTokens = nil
+		dropped = append(dropped, "max_tokens")
+	}
 	return dropped
 }
 
