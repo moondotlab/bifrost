@@ -722,3 +722,33 @@ func TestImageGenToolUsageLogRoundTrip(t *testing.T) {
 	require.NoError(t, zero.SerializeFields())
 	assert.NotContains(t, zero.TokenUsage, "tool_usage")
 }
+
+func TestHistogramDimensionColumnMapsFixedDimensions(t *testing.T) {
+	tests := []struct {
+		dimension HistogramDimension
+		column    string
+	}{
+		{DimensionProvider, "provider"},
+		{DimensionTeam, "team_id"},
+		{DimensionCustomer, "customer_id"},
+		{DimensionUser, "user_id"},
+		{DimensionBusinessUnit, "business_unit_id"},
+		{DimensionProject, "project_id"},
+		{DimensionApp, "app"},
+		{DimensionUserAgent, "user_agent"},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.dimension), func(t *testing.T) {
+			column, ok := histogramDimensionColumn(tt.dimension)
+			require.True(t, ok)
+			assert.Equal(t, tt.column, column)
+		})
+	}
+}
+
+func TestHistogramDimensionColumnRejectsCompoundAndUnknownDimensions(t *testing.T) {
+	_, ok := histogramDimensionColumn(HistogramDimension("metadata_origin"))
+	assert.False(t, ok)
+	_, ok = histogramDimensionColumn(HistogramDimension("nonsense"))
+	assert.False(t, ok)
+}
