@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"slices"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -217,6 +218,57 @@ func TestDropLearnedParams(t *testing.T) {
 	if clone.ChatRequest.Params.Tools == nil {
 		t.Fatal("tools dropped even though only temperature/prompt_cache_options were learned")
 	}
+}
+
+func responsesTokenCapRequest() *schemas.BifrostRequest {
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-6.2-sol",
+			Params:   &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(256)},
+		},
+	}
+}
+
+func TestDropLearnedParamsTokenCaps(t *testing.T) {
+	t.Run("chat max_completion_tokens", func(t *testing.T) {
+		req := markerChatRequest()
+		req.ChatRequest.Params.MaxCompletionTokens = schemas.Ptr(128)
+		dropped := dropLearnedParams(newTestContext(), req, map[string]bool{"max_completion_tokens": true})
+		if req.ChatRequest.Params.MaxCompletionTokens != nil {
+			t.Fatal("learned-unsupported max_completion_tokens not dropped")
+		}
+		if !slices.Contains(dropped, "max_completion_tokens") {
+			t.Fatalf("expected max_completion_tokens in dropped params, got %v", dropped)
+		}
+	})
+
+	t.Run("responses max_output_tokens", func(t *testing.T) {
+		req := responsesTokenCapRequest()
+		dropped := dropLearnedParams(newTestContext(), req, map[string]bool{"max_output_tokens": true})
+		if req.ResponsesRequest.Params.MaxOutputTokens != nil {
+			t.Fatal("learned-unsupported max_output_tokens not dropped")
+		}
+		if !slices.Contains(dropped, "max_output_tokens") {
+			t.Fatalf("expected max_output_tokens in dropped params, got %v", dropped)
+		}
+	})
+
+	t.Run("other token-cap spellings are not dropped", func(t *testing.T) {
+		req := responsesTokenCapRequest()
+		dropLearnedParams(newTestContext(), req, map[string]bool{"max_completion_tokens": true})
+		if req.ResponsesRequest.Params.MaxOutputTokens == nil {
+			t.Fatal("max_output_tokens dropped even though only max_completion_tokens was learned")
+		}
+
+		chat := markerChatRequest()
+		chat.ChatRequest.Params.MaxCompletionTokens = schemas.Ptr(128)
+		dropLearnedParams(newTestContext(), chat, map[string]bool{"max_output_tokens": true})
+		if chat.ChatRequest.Params.MaxCompletionTokens == nil {
+			t.Fatal("max_completion_tokens dropped even though only max_output_tokens was learned")
+		}
+	})
 }
 
 // TestLearnedParamsEndToEnd runs the real plugin pair the way the orchestrator
