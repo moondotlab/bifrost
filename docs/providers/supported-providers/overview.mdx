@@ -93,6 +93,8 @@ Notes:
 - "Containers" refers to the Containers API operations for creating, listing, retrieving, and deleting containers and container files.
 - "Passthrough" refers to the Passthrough API, which forwards requests directly to the provider without Bifrost's transformation layer.
 
+The streaming columns cover HTTP. [Inworld](/providers/supported-providers/inworld#streaming-over-websocket) supports live transcription and incremental speech over WebSocket.
+
 ### Multimodal Embeddings
 
 The "Embeddings" column above covers text. The `/v1/embeddings` endpoint also accepts image, audio, video, file (PDF) and token parts, and which of those reach the model depends on the model family rather than the provider:

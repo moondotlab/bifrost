@@ -67,8 +67,34 @@ curl --fail http://localhost:8080/v1/audio/transcriptions \
 
 The same file upload works on `/openai/v1/audio/transcriptions`. Use `json` or `text` as the response format. The [transcription API](https://docs.inworld.ai/api-reference/sttAPI/speechtotext/transcribe) detects audio from its header. A file named with a `.pcm` extension is treated as signed 16-bit little-endian mono PCM at 16 kHz. Use a WAV file for cross-provider fallback.
 
+## Streaming over WebSocket
+
+Use the gateway credential on both connections. Bifrost keeps the Inworld credential upstream. The file and MP3 examples above remain synchronous.
+
+For [transcription](https://docs.inworld.ai/api-reference/sttAPI/speechtotext/transcribe-stream-websocket), connect to `/v1/realtime?intent=transcription`. Send each line as its own JSON message. Wait for `session.updated` before sending mono signed little-endian 16 kHz PCM. Replace the sample with base64 audio and repeat the append event as needed.
+
+```jsonl
+{"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transcription":{"model":"inworld/inworld-stt-1"},"turn_detection":null}}}}
+{"type":"input_audio_buffer.append","audio":"AQI="}
+{"type":"input_audio_buffer.commit"}
+```
+
+Use the full `transcript` on each `conversation.item.input_audio_transcription.delta` to replace the draft. Wait for `conversation.item.input_audio_transcription.completed` before beginning another turn. Commit manually when speech ends.
+
+For [synthesis](https://docs.inworld.ai/api-reference/ttsAPI/texttospeech/synthesize-speech-websocket), connect to `/v1/audio/speech/stream`. Wait for `speech.session.created` after the first event.
+
+```jsonl
+{"type":"speech.config","model":"inworld/inworld-tts-2-flash","voice":"Ashley","response_format":"pcm"}
+{"type":"speech.text","text":"Hello."}
+{"type":"speech.flush"}
+{"type":"speech.text","text":"How can I help?"}
+{"type":"speech.end"}
+```
+
+Decode `speech.audio.delta.audio` as base64 PCM16 mono at 24 kHz. Use `speech.cancel` to drop the current context and continue with new text, or `speech.end` to drain audio through `speech.audio.done`. A text frame accepts up to 2,000 UTF-16 code units. A live session stays on one provider.
+
 ## Usage and limits
 
-These operations are synchronous. Streaming and WebSocket sessions are unavailable through this adapter.
+The following usage fields refer to synchronous requests.
 
 Bifrost uses the reported processed character count for synthesis, with a UTF-16 count as a fallback. Transcription usage converts milliseconds to fractional seconds. The default datasheet sync fills missing rates for `inworld-tts-2`, `inworld-tts-2-flash` and `inworld-stt-1`. Check your configured pricing for `inworld-stt-1.5` before relying on cost-based limits. A private datasheet controls its own rates.
