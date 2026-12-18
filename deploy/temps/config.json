@@ -1,0 +1,124 @@
+{
+	"$schema": "https://www.getbifrost.ai/schema",
+	"encryption_key": "env.BIFROST_ENCRYPTION_KEY",
+	"setup_token": "env.BIFROST_SETUP_TOKEN",
+	"client": {
+		"drop_excess_requests": false,
+		"enable_logging": true,
+		"enforce_auth_on_inference": true,
+		"bifrost_url": "https://dwoqmoxxxx.zeabur.app",
+		"bifrost_mcp_allow_writes": true
+	},
+	"governance": {
+		"auth_config": {
+			"is_enabled": true,
+			"admin_username": "env.BIFROST_ADMIN_USERNAME",
+			"admin_password": "env.BIFROST_ADMIN_PASSWORD",
+			"disable_auth_on_inference": false
+		},
+		"virtual_keys": [
+			{
+				"id": "vk-default",
+				"name": "default",
+				"value": "env.BIFROST_VIRTUAL_KEY",
+				"is_active": true,
+				"provider_configs": [
+					{
+						"provider": "openai",
+						"allowed_models": [
+							"*"
+						],
+						"key_ids": [
+							"*"
+						],
+						"weight": 1
+					},
+					{
+						"provider": "anthropic",
+						"allowed_models": [
+							"*"
+						],
+						"key_ids": [
+							"*"
+						],
+						"weight": 1
+					},
+					{
+						"provider": "openrouter",
+						"allowed_models": [
+							"*"
+						],
+						"key_ids": [
+							"*"
+						],
+						"weight": 1
+					},
+					{
+						"provider": "deepseek",
+						"allowed_models": [
+							"*"
+						],
+						"key_ids": [
+							"*"
+						],
+						"weight": 1
+					}
+				]
+			}
+		]
+	},
+	"providers": {
+		"openai": {
+			"keys": [
+				{
+					"name": "openai-primary",
+					"value": "env.OPENAI_API_KEY",
+					"models": [
+						"*"
+					],
+					"weight": 1.0
+				}
+			]
+		},
+		"openrouter": {
+			"keys": [
+				{
+					"name": "openrouter-primary",
+					"value": "env.OPENROUTER_API_KEY",
+					"models": [
+						"*"
+					],
+					"weight": 1.0
+				}
+			]
+		}
+	},
+	"config_store": {
+		"enabled": true,
+		"type": "postgres",
+		"config": {
+			"host": "env.POSTGRES_HOST",
+			"port": "5432",
+			"user": "env.POSTGRES_USERNAME",
+			"password": "env.POSTGRES_PASSWORD",
+			"db_name": "bifrost",
+			"ssl_mode": "disable",
+			"max_idle_conns": 5,
+			"max_open_conns": 50
+		}
+	},
+	"logs_store": {
+		"enabled": true,
+		"type": "clickhouse",
+		"retention_days": 0,
+		"config": {
+			"host": "env.CLICKHOUSE_HOST",
+			"port": "9000",
+			"protocol": "native",
+			"secure": false,
+			"database": "bifrost",
+			"username": "env.CLICKHOUSE_USER",
+			"password": "env.CLICKHOUSE_PASSWORD"
+		}
+	}
+}
