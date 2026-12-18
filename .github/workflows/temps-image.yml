@@ -55,8 +55,6 @@ jobs:
           tags: bifrost-base:${{ steps.meta.outputs.short_sha }}
           build-args: |
             VERSION=${{ steps.meta.outputs.short_sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Add Temps wrapper layer and push
         uses: docker/build-push-action@v6
