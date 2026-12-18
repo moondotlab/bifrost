@@ -29,7 +29,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # docker driver: the locally loaded base image must be visible to the wrapper build
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
 
       - name: Log in to registry.moondotlab.xyz
         uses: docker/login-action@v3
