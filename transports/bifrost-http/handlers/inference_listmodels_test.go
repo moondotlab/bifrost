@@ -610,3 +610,126 @@ func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
 		t.Fatal("the upstream was never called")
 	}
 }
+
+// Exercise the actual native and OpenAI-compatible HTTP conversions, key
+// selection and governance hooks together. All upstream calls stay local.
+func TestSpeechProviderGateway(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tts/v1/voice":
+			payload, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Contains(payload, []byte(`"voiceId":"Ashley"`)) {
+				t.Errorf("unexpected Inworld voice: %s (%v)", payload, err)
+			}
+			if bytes.Contains(payload, []byte(`"text":"success"`)) {
+				fmt.Fprint(w, `{"audioContent":"SUQz","usage":{"processedCharactersCount":7}}`)
+				return
+			}
+			// Some upstream proxies return a 200 HTML error page. This must
+			// still trigger the configured fallback before sending audio.
+			fmt.Fprint(w, "<html>unavailable</html>")
+		case "/audio/speech":
+			body, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Contains(body, []byte(`"voice":"af_bella"`)) || bytes.Contains(body, []byte("provider_voices")) || !bytes.Contains(body, []byte("hexgrad/Kokoro-82M")) {
+				t.Errorf("unexpected synthesized body %s (%v)", body, err)
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			fmt.Fprint(w, "ID3-speech")
+		case "/stt/v1/transcribe":
+			fmt.Fprint(w, `{"transcription":{"transcript":"hello"},"usage":{"transcribedAudioMs":1250}}`)
+		case "/audio/transcriptions":
+			fmt.Fprint(w, `{"text":"hello","duration":1.25}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer upstream.Close()
+	log := bifrost.NewNoOpLogger()
+	SetLogger(log)
+	catalog := modelcatalog.NewTestCatalog(nil)
+	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}}
+	vk := configtables.TableVirtualKey{ID: "audio", Name: "audio", Value: *schemas.NewSecretVar("sk-bf-audio"), IsActive: new(true)}
+	for _, provider := range []schemas.ModelProvider{schemas.Inworld, schemas.DeepInfra} {
+		keys := []schemas.Key{{ID: string(provider), Weight: 1, Value: *schemas.NewSecretVar("fake"), Models: schemas.WhiteList{"*"}}}
+		catalog.SetKeyConfigForProvider(provider, keys)
+		config.Providers[provider] = configstore.ProviderConfig{Keys: keys, NetworkConfig: &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true}, ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10}}
+		vk.ProviderConfigs = append(vk.ProviderConfigs, configtables.TableVirtualKeyProviderConfig{Provider: string(provider), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true})
+	}
+	primaryOnly := configtables.TableVirtualKey{
+		ID: "inworld-only", Name: "inworld-only", Value: *schemas.NewSecretVar("sk-bf-inworld-only"), IsActive: new(true),
+		ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: "inworld", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+	}
+	denied := scribeVirtualKey("denied", schemas.WhiteList{"*"}, nil, false)
+	plugin, err := governance.Init(t.Context(), nil, log, nil, &configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{vk, denied, primaryOnly}}, catalog, nil, scribeInMemoryStore{config})
+	require.NoError(t, err)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: log, ModelCatalog: catalog, LLMPlugins: []schemas.LLMPlugin{plugin}})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	handler := NewInferenceHandler(nil, client, config)
+	sdk := router.New()
+	integrations.NewOpenAIRouter(client, config, nil, log).RegisterRoutes(sdk)
+	for _, prefix := range []string{"", "/openai"} {
+		for _, tc := range []struct {
+			name, input, key, wantAudio string
+			attempts                    int32
+		}{
+			{"primary", "success", vk.Value.GetValue(), "ID3", 1},
+			{"fallback", "failure", vk.Value.GetValue(), "ID3-speech", 2},
+			{"blocked-fallback", "failure", primaryOnly.Value.GetValue(), "", 1},
+			{"blocked-primary", "failure", denied.Value.GetValue(), "", 0},
+		} {
+			t.Run(prefix+"/speech/"+tc.name, func(t *testing.T) {
+				before := calls.Load()
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI(prefix + "/v1/audio/speech")
+				ctx.Request.Header.SetMethod("POST")
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.Header.Set("x-bf-vk", tc.key)
+				ctx.Request.SetBodyString(fmt.Sprintf(`{
+                    "model":"inworld/inworld-tts-2-flash","input":%q,"voice":"alloy",
+                    "provider_voices":{"inworld":"Ashley","deepinfra":"af_bella"},
+                    "fallbacks":["deepinfra/hexgrad/Kokoro-82M"]
+                }`, tc.input))
+				if prefix == "" {
+					handler.speech(ctx)
+				} else {
+					sdk.Handler(ctx)
+				}
+				require.Equal(t, tc.attempts, calls.Load()-before)
+				if tc.wantAudio == "" {
+					require.GreaterOrEqual(t, ctx.Response.StatusCode(), 400)
+					return
+				}
+				require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				require.Equal(t, tc.wantAudio, string(ctx.Response.Body()))
+			})
+		}
+		for _, model := range []string{"inworld/inworld-stt-1", "deepinfra/openai/whisper-large-v3-turbo"} {
+			t.Run(prefix+"/"+model, func(t *testing.T) {
+				for _, key := range []configtables.TableVirtualKey{vk, denied} {
+					ctx := scribeTranscriptionContext(t, model, key.Value.GetValue())
+					before := calls.Load()
+					if prefix == "" {
+						handler.transcription(ctx)
+					} else {
+						ctx.Request.SetRequestURI(prefix + "/v1/audio/transcriptions")
+						sdk.Handler(ctx)
+					}
+					if key.ID == denied.ID {
+						require.Equal(t, 403, ctx.Response.StatusCode())
+						require.Equal(t, before, calls.Load())
+						continue
+					}
+					require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+					require.Contains(t, string(ctx.Response.Body()), "hello")
+					require.Contains(t, string(ctx.Response.Body()), "1.25")
+				}
+			})
+		}
+	}
+	require.Equal(t, int32(12), calls.Load())
+}

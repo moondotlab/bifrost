@@ -1,0 +1,74 @@
+---
+title: "Inworld"
+description: "Synthesize and transcribe audio through Bifrost with Inworld credentials and provider-specific fallback voices."
+icon: "microphone"
+---
+
+## Configure the provider
+
+Store the Base64 credential from the Inworld portal in `INWORLD_API_KEY` on the gateway. Bifrost adds the Basic authentication scheme. Do not encode the credential a second time.
+
+Merge this entry into your gateway configuration.
+
+```json
+{
+  "providers": {
+    "inworld": {
+      "keys": [
+        { "name": "Inworld", "value": "env.INWORLD_API_KEY", "models": ["*"], "weight": 1 }
+      ]
+    }
+  }
+}
+```
+
+Model discovery checks access to the workspace with `GET /voices/v1/voices?pageSize=1` and returns the adapter's speech model list, subject to key restrictions. This check requires permission to list voices. It does not synthesize or transcribe audio.
+
+## Synthesize speech with fallback
+
+Configure each fallback provider separately and allow the virtual key to use each target. Omit `fallbacks` and `provider_voices` for Inworld alone. Both `/v1/audio/speech` and `/openai/v1/audio/speech` accept this request.
+
+```bash
+curl --fail http://localhost:8080/v1/audio/speech \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "inworld/inworld-tts-2-flash",
+    "input": "Hello from Bifrost.",
+    "voice": "Ashley",
+    "response_format": "mp3",
+    "provider_voices": {
+      "deepinfra": "af_bella",
+      "openai": "alloy",
+      "elevenlabs": "21m00Tcm4TlvDq8ikWAM"
+    },
+    "fallbacks": [
+      "deepinfra/hexgrad/Kokoro-82M",
+      "openai/tts-1",
+      "elevenlabs/eleven_flash_v2_5"
+    ]
+  }' --output speech.mp3
+```
+
+Bifrost selects a voice for each attempt. An absent or empty override keeps the original `voice`. The voice map stays in Bifrost. A fallback can send the input to another provider, so include only providers approved to process that data.
+
+Use one voice and a speed from 0.5 to 1.5. Supported output formats are `mp3` (default), `opus`, `wav`, `flac` and headerless `pcm` at 24 kHz. The [synchronous Inworld API](https://docs.inworld.ai/api-reference/ttsAPI/texttospeech/synthesize-speech) accepts up to 2,000 UTF-16 code units.
+
+## Transcribe a recording
+
+```bash
+curl --fail http://localhost:8080/v1/audio/transcriptions \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY" \
+  -F model=inworld/inworld-stt-1 \
+  -F file=@sample.wav \
+  -F language=en \
+  -F fallbacks=deepinfra/openai/whisper-large-v3-turbo
+```
+
+The same file upload works on `/openai/v1/audio/transcriptions`. Use `json` or `text` as the response format. The [transcription API](https://docs.inworld.ai/api-reference/sttAPI/speechtotext/transcribe) detects audio from its header. A file named with a `.pcm` extension is treated as signed 16-bit little-endian mono PCM at 16 kHz. Use a WAV file for cross-provider fallback.
+
+## Usage and limits
+
+These operations are synchronous. Streaming and WebSocket sessions are unavailable through this adapter.
+
+Bifrost uses the reported processed character count for synthesis, with a UTF-16 count as a fallback. Transcription usage converts milliseconds to fractional seconds. The default datasheet sync fills missing rates for `inworld-tts-2`, `inworld-tts-2-flash` and `inworld-stt-1`. Check your configured pricing for `inworld-stt-1.5` before relying on cost-based limits. A private datasheet controls its own rates.

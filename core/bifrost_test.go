@@ -11334,3 +11334,79 @@ func TestLearnParamRejection(t *testing.T) {
 		t.Fatal("expected repeat rejection on the first pair to still report no change")
 	}
 }
+
+func TestSpeechProviderFallback(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		switch r.URL.Path {
+		case "/tts/v1/voice", "/stt/v1/transcribe":
+			assert.Equal(t, "Basic key-inworld", r.Header.Get("Authorization"))
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"message":"temporarily unavailable"}`)
+		case "/audio/speech", "/v1/audio/speech":
+			data, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			model := gjson.GetBytes(data, "model").String()
+			assert.False(t, gjson.GetBytes(data, "provider_voices").Exists())
+			if model == "hexgrad/Kokoro-82M" {
+				assert.Equal(t, "Bearer key-deepinfra", r.Header.Get("Authorization"))
+				assert.Equal(t, "af_bella", gjson.GetBytes(data, "voice").String())
+			} else {
+				assert.Equal(t, "Bearer key-openai", r.Header.Get("Authorization"))
+				assert.Equal(t, "alloy", gjson.GetBytes(data, "voice").String())
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			fmt.Fprint(w, "ID3")
+		case "/v1/text-to-speech/voice123":
+			assert.Equal(t, "key-elevenlabs", r.Header.Get("xi-api-key"))
+			w.Header().Set("Content-Type", "audio/mpeg")
+			fmt.Fprint(w, "ID3")
+		case "/audio/transcriptions":
+			assert.Equal(t, "Bearer key-deepinfra", r.Header.Get("Authorization"))
+			assert.Equal(t, "openai/whisper-large-v3-turbo", r.FormValue("model"))
+			fmt.Fprint(w, `{"duration":1.5,"text":"hello"}`)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer upstream.Close()
+	account := NewMockAccount()
+	for _, p := range []schemas.ModelProvider{schemas.Inworld, schemas.DeepInfra, schemas.Elevenlabs, schemas.OpenAI} {
+		account.AddProviderWithBaseURL(p, 1, 4, upstream.URL)
+		account.configs[p].NetworkConfig.MaxRetries = 0
+		account.configs[p].NetworkConfig.AllowPrivateNetwork = true
+		account.SetKeysForProvider(p, []schemas.Key{{ID: string(p), Models: schemas.WhiteList{"*"}, Weight: 1, Value: *schemas.NewSecretVar("key-" + string(p))}})
+	}
+	client := scenarioClient(t, account, nil, nil)
+	for _, tc := range []struct {
+		p            schemas.ModelProvider
+		model, voice string
+	}{
+		{schemas.DeepInfra, "hexgrad/Kokoro-82M", "af_bella"},
+		{schemas.OpenAI, "tts-1", "alloy"},
+		{schemas.Elevenlabs, "eleven_flash_v2_5", "voice123"},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		req := &schemas.BifrostSpeechRequest{Provider: schemas.Inworld, Model: "inworld-tts-2", Input: &schemas.SpeechInput{Input: "你好"}, Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Ashley")}}, ProviderVoices: map[schemas.ModelProvider]string{tc.p: tc.voice}, Fallbacks: []schemas.Fallback{{Provider: tc.p, Model: tc.model}}}
+		resp, e := client.SpeechRequest(ctx, req)
+		if e != nil {
+			t.Fatal(e.GetErrorString())
+		}
+		require.Equal(t, tc.p, resp.ExtraFields.Provider)
+		require.Equal(t, "ID3", string(resp.Audio))
+		require.Equal(t, 2, resp.Usage.InputChars)
+		require.Equal(t, "Ashley", *req.Params.VoiceConfig.Voice)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, e := client.TranscriptionRequest(ctx, &schemas.BifrostTranscriptionRequest{Provider: schemas.Inworld, Model: "inworld-stt-1", Input: &schemas.TranscriptionInput{Filename: "sample.wav", File: []byte("RIFF")}, Fallbacks: []schemas.Fallback{{Provider: schemas.DeepInfra, Model: "openai/whisper-large-v3-turbo"}}})
+	if e != nil {
+		t.Fatal(e.GetErrorString())
+	}
+	require.Equal(t, schemas.DeepInfra, resp.ExtraFields.Provider)
+	require.Equal(t, 1.5, *resp.Usage.Seconds)
+	require.Equal(t, int32(8), attempts.Load())
+}

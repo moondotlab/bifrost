@@ -62,3 +62,15 @@ func TestPrepareSpeechRequestVoiceValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareSpeechProviderVoices(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBodyString(`{"model":"inworld/inworld-tts-2","input":"hello","voice":"Ashley","fallbacks":["deepinfra/hexgrad/Kokoro-82M"],"provider_voices":{"deepinfra":"af_bella"}}`)
+	_, req, err := prepareSpeechRequest(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Provider != "inworld" || len(req.Fallbacks) != 1 || req.Fallbacks[0].Model != "hexgrad/Kokoro-82M" || *req.ForProvider("deepinfra").Params.VoiceConfig.Voice != "af_bella" || req.Params.ExtraParams["provider_voices"] != nil {
+		t.Fatal("provider voice mapping was lost or forwarded upstream")
+	}
+}

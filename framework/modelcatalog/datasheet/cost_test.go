@@ -8356,3 +8356,37 @@ func TestCalculateCostBreakdownForUsage_ImageGenTool(t *testing.T) {
 	require.NotNil(t, cost)
 	assert.InDelta(t, 10*2e-6+2*1e-5+100*2e-6+5000*8e-6, cost.TotalCost, 1e-12)
 }
+
+func TestSpeechProvidersDefaultPrices(t *testing.T) {
+	data := map[string]Entry{"inworld/inworld-tts-2": {Provider: "inworld", Mode: "audio_speech", InputCostPerCharacter: new(1.0)}}
+	addSpeechPrices(data)
+	s := NewTestStore(nil)
+	s.applyPricingData(data)
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		cost     float64
+	}{
+		{schemas.Inworld, "inworld-tts-2", 4},
+		{schemas.Inworld, "inworld-tts-2-flash", 0.000060},
+		{schemas.DeepInfra, "hexgrad/Kokoro-82M", 0.00000396},
+	} {
+		r := &schemas.BifrostResponse{SpeechResponse: &schemas.BifrostSpeechResponse{Usage: &schemas.SpeechUsage{InputChars: 4}, ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.SpeechRequest, RoutingInfo: routingInfoFor(tc.provider, tc.model)}}}
+		cost := s.CalculateCostBreakdown(r, nil)
+		require.NotNil(t, cost, tc.model)
+		require.InDelta(t, tc.cost, cost.TotalCost, 1e-12, tc.model)
+	}
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		cost     float64
+	}{
+		{schemas.Inworld, "inworld-stt-1", 1.25 * 0.1 / 3600},
+		{schemas.DeepInfra, "openai/whisper-large-v3-turbo", 1.25 * 0.0002 / 60},
+	} {
+		r := &schemas.BifrostResponse{TranscriptionResponse: &schemas.BifrostTranscriptionResponse{Usage: &schemas.TranscriptionUsage{Type: "duration", Seconds: new(1.25)}, ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.TranscriptionRequest, RoutingInfo: routingInfoFor(tc.provider, tc.model)}}}
+		cost := s.CalculateCostBreakdown(r, nil)
+		require.NotNil(t, cost, tc.model)
+		require.InDelta(t, tc.cost, cost.TotalCost, 1e-12, tc.model)
+	}
+}

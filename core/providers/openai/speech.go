@@ -9,11 +9,12 @@ func (request *OpenAISpeechRequest) ToBifrostSpeechRequest(ctx *schemas.BifrostC
 	provider, model := schemas.ParseModelString(request.Model, "")
 
 	return &schemas.BifrostSpeechRequest{
-		Provider:  provider,
-		Model:     model,
-		Input:     &schemas.SpeechInput{Input: request.Input},
-		Params:    &request.SpeechParameters,
-		Fallbacks: schemas.ParseFallbacks(request.Fallbacks),
+		Provider:       provider,
+		ProviderVoices: request.ProviderVoices,
+		Model:          model,
+		Input:          &schemas.SpeechInput{Input: request.Input},
+		Params:         &request.SpeechParameters,
+		Fallbacks:      schemas.ParseFallbacks(request.Fallbacks),
 	}
 }
 

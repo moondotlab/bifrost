@@ -21,6 +21,11 @@ SpeechRequest:
       type: string
       enum: [sse]
       description: Set to "sse" to enable streaming
+    provider_voices:
+      type: object
+      description: Voice ID by provider for each routing attempt. Defaults to voice.
+      additionalProperties:
+        type: string
     voice:
       $ref: '#/SpeechVoiceInput'
     instructions:

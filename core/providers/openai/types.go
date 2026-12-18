@@ -1639,8 +1639,9 @@ func (resp *OpenAIResponsesRequest) IsStreamingRequested() bool {
 
 // OpenAISpeechRequest represents an OpenAI speech synthesis request
 type OpenAISpeechRequest struct {
-	Model string `json:"model"`
-	Input string `json:"input"`
+	ProviderVoices map[schemas.ModelProvider]string `json:"provider_voices,omitempty"`
+	Model          string                           `json:"model"`
+	Input          string                           `json:"input"`
 
 	schemas.SpeechParameters
 	StreamFormat *string `json:"stream_format,omitempty"`

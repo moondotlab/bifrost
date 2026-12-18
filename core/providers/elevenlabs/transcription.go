@@ -2,6 +2,7 @@ package elevenlabs
 
 import (
 	"errors"
+	"maps"
 	"strings"
 
 	"github.com/bytedance/sonic"
@@ -26,7 +27,8 @@ func ToElevenlabsTranscriptionRequest(bifrostReq *schemas.BifrostTranscriptionRe
 		return req
 	}
 
-	params := bifrostReq.Params
+	params := *bifrostReq.Params
+	params.ExtraParams = maps.Clone(params.ExtraParams)
 
 	if params.Language != nil {
 		req.LanguageCode = params.Language
@@ -83,7 +85,7 @@ func ToElevenlabsTranscriptionRequest(bifrostReq *schemas.BifrostTranscriptionRe
 			delete(params.ExtraParams, "use_multi_channel")
 			req.UseMultiChannel = useMultiChannel
 		}
-		req.ExtraParams = bifrostReq.Params.ExtraParams
+		req.ExtraParams = params.ExtraParams
 	}
 
 	if len(params.AdditionalFormats) > 0 {

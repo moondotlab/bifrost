@@ -24,6 +24,8 @@ ModelProvider:
     - sgl
     - vertex
     - openrouter
+    - deepinfra
+    - inworld
     - elevenlabs
     - huggingface
     - nebius

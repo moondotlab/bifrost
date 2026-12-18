@@ -6,12 +6,33 @@ import (
 )
 
 type BifrostSpeechRequest struct {
-	Provider       ModelProvider     `json:"provider"`
-	Model          string            `json:"model"`
-	Input          *SpeechInput      `json:"input,omitempty"`
-	Params         *SpeechParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback        `json:"fallbacks,omitempty"`
-	RawRequestBody []byte            `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	ProviderVoices map[ModelProvider]string `json:"provider_voices,omitempty"`
+	Provider       ModelProvider            `json:"provider"`
+	Model          string                   `json:"model"`
+	Input          *SpeechInput             `json:"input,omitempty"`
+	Params         *SpeechParameters        `json:"params,omitempty"`
+	Fallbacks      []Fallback               `json:"fallbacks,omitempty"`
+	RawRequestBody []byte                   `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+}
+
+// ForProvider resolves the voice for this attempt only. Voice IDs are not
+// portable across providers. Leave the original available to later attempts.
+func (r *BifrostSpeechRequest) ForProvider(provider ModelProvider) *BifrostSpeechRequest {
+	if r == nil || len(r.ProviderVoices) == 0 {
+		return r
+	}
+	voice := r.ProviderVoices[provider]
+	if voice == "" {
+		return r
+	}
+	attempt := *r
+	var params SpeechParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	params.VoiceConfig = &SpeechVoiceInput{Voice: &voice}
+	attempt.Params = &params
+	return &attempt
 }
 
 func (r *BifrostSpeechRequest) GetRawRequestBody() []byte {

@@ -828,5 +828,33 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
+test("audio routes use the provider prefix of JSON and multipart models", () => {
+  const source = join(WORK, "source-audio.json");
+  const models = ["deepinfra/openai/whisper-large-v3", "inworld/inworld-stt-1", "elevenlabs/scribe_v2"];
+  const item = models.flatMap((model) => [
+    {
+      name: model,
+      request: {
+        method: "POST",
+        url: "{{baseUrl}}/openai/v1/audio/transcriptions",
+        body: { mode: "formdata", formdata: [{ key: "model", value: model, type: "text" }] },
+      },
+    },
+    {
+      name: model + "-speech",
+      request: {
+        method: "POST",
+        url: "{{baseUrl}}/v1/audio/speech",
+        body: { mode: "raw", raw: JSON.stringify({ model, input: "OpenAI" }) },
+      },
+    },
+  ]);
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item }));
+  for (const model of models) {
+    assert.deepEqual(runFilter(["--provider", model.split("/")[0]], { source }), [model, model + "-speech"]);
+  }
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), []);
+});
+
 rmSync(WORK, { recursive: true, force: true });
 console.log(`\n${passed} passed`);

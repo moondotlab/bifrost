@@ -313,6 +313,14 @@ const SDK_ROUTE_FAMILY = [
 const sdkRouteProviderOf = (item, ancestorNames) => {
   const req = item.request || {};
   const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
+  // Both audio routes can point to a speech provider. Use the outer namespace
+  // even when the model itself names another provider (deepinfra/openai/...).
+  if (/\/v1\/audio\/(speech|transcriptions)(?:\?|$)/.test(url)) {
+    const model = req.body?.formdata?.find((f) => f.key === "model" && !f.disabled)?.value
+      ?? req.body?.raw?.match(/"model"\s*:\s*"([^"]+)"/)?.[1];
+    const speech = /^(inworld|deepinfra|elevenlabs)\//.exec(model || "");
+    if (speech) return speech[1];
+  }
   const route = SDK_ROUTE_FAMILY.find(([re]) => re.test(url));
   if (!route) return undefined;
   if (route[2] && !(ancestorNames || []).some((n) => /interactions/i.test(n))) return undefined;

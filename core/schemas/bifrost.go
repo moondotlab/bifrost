@@ -74,6 +74,8 @@ const (
 	DeepSeek      ModelProvider = "deepseek"
 	Gemini        ModelProvider = "gemini"
 	OpenRouter    ModelProvider = "openrouter"
+	DeepInfra     ModelProvider = "deepinfra"
+	Inworld       ModelProvider = "inworld"
 	Elevenlabs    ModelProvider = "elevenlabs"
 	HuggingFace   ModelProvider = "huggingface"
 	Nebius        ModelProvider = "nebius"
@@ -133,6 +135,8 @@ var StandardProviders = []ModelProvider{
 	SGL,
 	Vertex,
 	OpenRouter,
+	DeepInfra,
+	Inworld,
 	Elevenlabs,
 	HuggingFace,
 	Nebius,

@@ -44,6 +44,10 @@ ElevenLabs is a specialized audio provider for text-to-speech and speech-to-text
 ElevenLabs SDKs, and HTTP or WebSocket clients written for ElevenLabs, can also call Bifrost under the `/elevenlabs` base URL. Their requests are forwarded to ElevenLabs as sent, with no conversion. See the [ElevenLabs SDK integration](../../integrations/elevenlabs-sdk/overview).
 </Info>
 
+## Cross-provider fallback
+
+On `/v1/audio/speech` and `/openai/v1/audio/speech`, set `provider_voices.elevenlabs` to an ElevenLabs voice ID when the primary provider uses a different voice. See the [fallback example](./inworld#synthesize-speech-with-fallback). Bifrost keeps the original request parameters available across retries for both synthesis and transcription.
+
 ## Setup & Configuration
 
 Configure ElevenLabs as a provider.

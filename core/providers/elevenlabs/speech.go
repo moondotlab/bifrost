@@ -1,6 +1,8 @@
 package elevenlabs
 
 import (
+	"maps"
+
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -32,7 +34,7 @@ func ToElevenlabsSpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *Eleven
 	}
 
 	if bifrostReq.Params != nil {
-		elevenlabsReq.ExtraParams = bifrostReq.Params.ExtraParams
+		elevenlabsReq.ExtraParams = maps.Clone(bifrostReq.Params.ExtraParams)
 		voiceSettings := ElevenlabsVoiceSettings{}
 		hasVoiceSettings := false
 

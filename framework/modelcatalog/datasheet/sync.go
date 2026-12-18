@@ -327,5 +327,41 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 		s.logger.Debug("successfully downloaded and parsed %d pricing records", len(pricingData))
 	}
 
+	if rawURL == DefaultURL && len(pricingData) > 0 {
+		addSpeechPrices(pricingData)
+	}
 	return pricingData, nil
+}
+
+// addSpeechPrices fills gaps in the default feed only. A private datasheet
+// remains authoritative, as do upstream entries and operator overrides.
+// https://inworld.ai/pricing and https://api.deepinfra.com/v1/openai/models
+func addSpeechPrices(entries map[string]Entry) {
+	for _, row := range []struct {
+		provider, model string
+		chars, seconds  float64
+	}{
+		{"inworld", "inworld-tts-2", 20.0 / 1e6, 0},
+		{"inworld", "inworld-tts-2-flash", 15.0 / 1e6, 0},
+		{"inworld", "inworld-stt-1", 0, 0.10 / 3600},
+		{"deepinfra", "hexgrad/Kokoro-82M", 0.99 / 1e6, 0},
+		{"deepinfra", "Qwen/Qwen3-TTS", 20.0 / 1e6, 0},
+		{"deepinfra", "Qwen/Qwen3-TTS-VoiceDesign", 20.0 / 1e6, 0},
+		{"deepinfra", "openai/whisper-large-v3-turbo", 0, 0.00020 / 60},
+		{"deepinfra", "openai/whisper-large-v3", 0, 0.0000075},
+	} {
+		id := row.provider + "/" + row.model
+		if _, ok := entries[id]; ok {
+			continue
+		}
+		entry := Entry{Provider: row.provider, BaseModel: row.model}
+		if row.chars > 0 {
+			entry.Mode = "audio_speech"
+			entry.InputCostPerCharacter = new(row.chars)
+		} else {
+			entry.Mode = "audio_transcription"
+			entry.InputCostPerAudioPerSecond = new(row.seconds)
+		}
+		entries[id] = entry
+	}
 }

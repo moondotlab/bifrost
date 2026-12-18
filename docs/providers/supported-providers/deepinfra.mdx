@@ -1,0 +1,55 @@
+---
+title: "DeepInfra"
+description: "Route audio requests to DeepInfra through the Bifrost speech and transcription APIs."
+icon: "waveform"
+---
+
+## Configure the provider
+
+Set `DEEPINFRA_API_KEY` on the gateway to your DeepInfra token. Bifrost sends it with Bearer authentication to `https://api.deepinfra.com/v1/openai`. Merge the following provider into your configuration.
+
+```json
+{
+  "providers": {
+    "deepinfra": {
+      "keys": [
+        { "name": "DeepInfra", "value": "env.DEEPINFRA_API_KEY", "models": ["*"], "weight": 1 }
+      ]
+    }
+  }
+}
+```
+
+Discovery filters the [DeepInfra catalog](https://api.deepinfra.com/v1/openai/models) to models tagged `tts` or `stt`. The catalog is public. A successful lookup confirms reachability only. Verify key permissions separately.
+
+## Synthesize speech
+
+Keep the model owner's namespace after the provider prefix. For example, [Kokoro](https://deepinfra.com/hexgrad/Kokoro-82M) uses `hexgrad/Kokoro-82M`.
+
+```bash
+curl --fail http://localhost:8080/v1/audio/speech \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepinfra/hexgrad/Kokoro-82M","input":"Hello from Bifrost.","voice":"af_bella","response_format":"mp3"}' \
+  --output speech.mp3
+```
+
+For cross-provider fallback, choose a voice for each provider with [provider_voices](./inworld#synthesize-speech-with-fallback).
+
+## Transcribe audio
+
+```bash
+curl --fail http://localhost:8080/v1/audio/transcriptions \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY" \
+  -F model=deepinfra/openai/whisper-large-v3-turbo \
+  -F file=@sample.wav \
+  -F language=en
+```
+
+Both operations are also available under `/openai/v1/audio/`. This adapter supports synchronous requests only. Model capabilities and available voices vary.
+
+## Usage and pricing
+
+Bifrost counts synthesis input characters. For the OpenAI Whisper models, Bifrost requests verbose JSON upstream to obtain audio duration for default, JSON and text responses. The caller still receives the requested format. Models and formats that omit duration and usage may have no per-second cost recorded.
+
+The default datasheet sync fills missing rates for Kokoro-82M, Qwen3-TTS, Qwen3-TTS-VoiceDesign, Whisper large v3 and Whisper large v3 turbo. Custom datasheets retain their own rates. Check pricing for additional models and negotiated rates before applying budgets.

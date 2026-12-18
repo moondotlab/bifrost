@@ -1165,3 +1165,25 @@ func BenchmarkElevenlabsSpeechSessionFrames(b *testing.B) {
 		})
 	}
 }
+
+func TestElevenlabsRetryPreservesSpeechParameters(t *testing.T) {
+	speech := &schemas.BifrostSpeechRequest{Input: &schemas.SpeechInput{Input: "hello"}, Params: &schemas.SpeechParameters{ExtraParams: map[string]any{"stability": 0.42}}}
+	transcript := &schemas.BifrostTranscriptionRequest{Params: &schemas.TranscriptionParameters{ExtraParams: map[string]any{"diarize": true}}}
+	for range 2 {
+		tts := elevenlabs.ToElevenlabsSpeechRequest(speech)
+		stt := elevenlabs.ToElevenlabsTranscriptionRequest(transcript)
+		require.NotNil(t, tts.VoiceSettings)
+		require.Equal(t, 0.42, tts.VoiceSettings.Stability)
+		require.Equal(t, new(true), stt.Diarize)
+		require.NotContains(t, tts.ExtraParams, "stability")
+		require.NotContains(t, stt.ExtraParams, "diarize")
+	}
+}
+
+func BenchmarkElevenlabsSpeechRetry(b *testing.B) {
+	req := &schemas.BifrostSpeechRequest{Input: &schemas.SpeechInput{Input: "hello"}, Params: &schemas.SpeechParameters{ExtraParams: map[string]any{"stability": 0.42}}}
+	for b.Loop() {
+		req.Params.ExtraParams["stability"] = 0.42
+		elevenlabs.ToElevenlabsSpeechRequest(req)
+	}
+}

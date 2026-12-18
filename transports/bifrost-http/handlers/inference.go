@@ -262,6 +262,7 @@ var ocrParamsKnownFields = map[string]bool{
 }
 
 var speechParamsKnownFields = map[string]bool{
+	"provider_voices": true,
 	"model":           true,
 	"input":           true,
 	"fallbacks":       true,
@@ -695,6 +696,7 @@ type OCRHandlerRequest struct {
 }
 
 type SpeechRequest struct {
+	ProviderVoices map[schemas.ModelProvider]string `json:"provider_voices,omitempty"`
 	*schemas.SpeechInput
 	BifrostParams
 	*schemas.SpeechParameters
@@ -1795,11 +1797,12 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	}
 	req.SpeechParameters.ExtraParams = base.ExtraParams
 	return req, &schemas.BifrostSpeechRequest{
-		Provider:  base.Provider,
-		Model:     base.ModelName,
-		Input:     req.SpeechInput,
-		Params:    req.SpeechParameters,
-		Fallbacks: base.Fallbacks,
+		ProviderVoices: req.ProviderVoices,
+		Provider:       base.Provider,
+		Model:          base.ModelName,
+		Input:          req.SpeechInput,
+		Params:         req.SpeechParameters,
+		Fallbacks:      base.Fallbacks,
 	}, nil
 }
 

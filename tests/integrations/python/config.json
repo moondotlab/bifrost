@@ -85,6 +85,26 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "inworld": {
+      "keys": [
+        {
+          "name": "Inworld API Key",
+          "value": "env.INWORLD_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ]
+    },
+    "deepinfra": {
+      "keys": [
+        {
+          "name": "DeepInfra API Key",
+          "value": "env.DEEPINFRA_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ]
+    },
     "elevenlabs": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,

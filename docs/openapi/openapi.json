@@ -134491,6 +134491,8 @@
           "sgl",
           "vertex",
           "openrouter",
+          "deepinfra",
+          "inworld",
           "elevenlabs",
           "huggingface",
           "nebius",
@@ -141556,6 +141558,13 @@
           "input": {
             "type": "string",
             "description": "Text to convert to speech"
+          },
+          "provider_voices": {
+            "type": "object",
+            "description": "Voice ID by provider for each routing attempt. Defaults to voice.",
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "fallbacks": {
             "type": "array",

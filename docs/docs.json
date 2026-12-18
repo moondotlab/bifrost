@@ -158,6 +158,8 @@
                   "providers/supported-providers/cohere",
                   "providers/supported-providers/databricks",
                   "providers/supported-providers/deepseek",
+                  "providers/supported-providers/deepinfra",
+                  "providers/supported-providers/inworld",
                   "providers/supported-providers/elevenlabs",
                   "providers/supported-providers/fireworks",
                   "providers/supported-providers/gemini",

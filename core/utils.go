@@ -39,6 +39,8 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.Cohere,
 	schemas.Databricks,
 	schemas.DeepSeek,
+	schemas.DeepInfra,
+	schemas.Inworld,
 	schemas.Elevenlabs,
 	schemas.Gemini,
 	schemas.Groq,

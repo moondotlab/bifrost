@@ -1,4 +1,4 @@
-import { Database, Landmark, Link2, Network, Shuffle, Workflow } from "lucide-react";
+import { AudioLines, Layers, Database, Landmark, Link2, Network, Shuffle, Workflow } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "../utils";
 import { withBasePath } from "@/lib/utils/basePath";
@@ -252,6 +252,8 @@ export const ProviderIcons = {
 		);
 	},
 
+	deepinfra: ({ size = "md", className }: IconProps) => <Layers size={resolveSize(size)} className={className} />,
+	inworld: ({ size = "md", className }: IconProps) => <AudioLines size={resolveSize(size)} className={className} />,
 	elevenlabs: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 
