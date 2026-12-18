@@ -123,7 +123,7 @@ data: [DONE]
 
 ## Incremental Text-to-Speech: Streaming Text In and Audio Out
 
-When the text is still being written, for example by an LLM, open a WebSocket at `GET /v1/audio/speech/stream` and send the text as it arrives. Audio comes back while the sentence is still being generated. Providers: ElevenLabs (`eleven_v4_turbo`) and Soniox (`tts-rt-v2`).
+When the text is still being written, for example by an LLM, open a WebSocket at `GET /v1/audio/speech/stream` and send the text as it arrives. Audio comes back while the sentence is still being generated. Providers: ElevenLabs (`eleven_v4_turbo`), Soniox (`tts-rt-v2`) and [Inworld](/providers/supported-providers/inworld#streaming-over-websocket) (24 kHz PCM).
 
 Authentication, virtual keys, budgets and rate limits work as for the other inference endpoints. They are checked once, when the session opens. A session is one logged request, billed by the characters you sent.
 

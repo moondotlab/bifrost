@@ -5,7 +5,7 @@ type InworldSpeechRequest struct {
 	ModelID     string             `json:"modelId"`
 	Language    *string            `json:"language,omitempty"`
 	VoiceID     string             `json:"voiceId"`
-	Text        string             `json:"text"`
+	Text        string             `json:"text,omitempty"`
 	AudioConfig InworldAudioConfig `json:"audioConfig"`
 }
 

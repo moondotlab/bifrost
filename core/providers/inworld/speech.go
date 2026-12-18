@@ -12,6 +12,10 @@ func ToInworldSpeechRequest(r *schemas.BifrostSpeechRequest) (*InworldSpeechRequ
 	if r == nil || r.Input == nil || r.Input.Input == "" || r.Model == "" {
 		return nil, errors.New("model and input are required")
 	}
+	return speechConfig(r, r.Input.Input)
+}
+
+func speechConfig(r *schemas.BifrostSpeechRequest, text string) (*InworldSpeechRequest, error) {
 	p := r.Params
 	if p == nil || p.VoiceConfig == nil || p.VoiceConfig.Voice == nil || strings.TrimSpace(*p.VoiceConfig.Voice) == "" || len(p.VoiceConfig.MultiVoiceConfig) > 0 {
 		return nil, errors.New("inworld requires a single voice ID")
@@ -36,7 +40,7 @@ func ToInworldSpeechRequest(r *schemas.BifrostSpeechRequest) (*InworldSpeechRequ
 	default:
 		return nil, errors.New("unsupported inworld response format")
 	}
-	return &InworldSpeechRequest{ModelID: r.Model, Language: p.LanguageCode, VoiceID: *p.VoiceConfig.Voice, Text: r.Input.Input, AudioConfig: cfg}, nil
+	return &InworldSpeechRequest{ModelID: r.Model, Language: p.LanguageCode, VoiceID: *p.VoiceConfig.Voice, Text: text, AudioConfig: cfg}, nil
 }
 
 // Inworld meters UTF-16 code units, including surrogate pairs.

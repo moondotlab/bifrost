@@ -1,4 +1,4 @@
-// Package inworld implements Inworld's synchronous speech APIs.
+// Package inworld implements Inworld's speech APIs.
 package inworld
 
 import (
