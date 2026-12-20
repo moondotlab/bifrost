@@ -45,6 +45,9 @@ jobs:
         id: meta
         run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
+      - name: Test Temps entrypoint config rewrite
+        run: python3 deploy/temps/entrypoint-temps.test.py
+
       - name: Build bifrost base image
         uses: docker/build-push-action@v6
         with:
