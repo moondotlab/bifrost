@@ -79,6 +79,25 @@ type LocalGovernanceStore struct {
 
 	rateLimitResetGens map[string]uint64 // per-rate-limit reset count; see markRateLimitResetLocked
 
+	// Dirty boundary markers for OSS multi-instance DB sync, each guarded by
+	// the matching baseline mutex above (RequestsMu before TokensMu).
+	dirtyBudgetBoundaries           map[string]budgetDirtyBoundary
+	dirtyRateLimitTokenBoundaries   map[string]bool
+	dirtyRateLimitRequestBoundaries map[string]bool
+
+	// Incremental pull watermarks for OSS multi-instance DB sync.
+	lastBudgetPullMu    sync.Mutex
+	lastBudgetPullAt    time.Time
+	lastRateLimitPullMu sync.Mutex
+	lastRateLimitPullAt time.Time
+
+	// Singleflight + bounded negative cache for on-demand VK miss-loads.
+	vkMissMu         sync.Mutex
+	vkMissNeg        map[string]time.Time
+	vkMissInFlight   map[string]*vkMissCall
+	vkIDMissNeg      map[string]time.Time
+	vkIDMissInFlight map[string]*vkMissCall
+
 	// Config store for refresh operations
 	configStore configstore.ConfigStore
 
@@ -320,9 +339,16 @@ func NewLocalGovernanceStore(ctx context.Context, logger schemas.Logger, configS
 		configStore:                    configStore,
 		logger:                         logger,
 		modelCatalog:                   modelCatalog,
-		LastDBUsagesBudgets:            make(map[string]float64),
-		LastDBUsagesRequestsRateLimits: make(map[string]int64),
-		LastDBUsagesTokensRateLimits:   make(map[string]int64),
+		LastDBUsagesBudgets:             make(map[string]float64),
+		LastDBUsagesRequestsRateLimits:  make(map[string]int64),
+		LastDBUsagesTokensRateLimits:    make(map[string]int64),
+		dirtyBudgetBoundaries:           make(map[string]budgetDirtyBoundary),
+		dirtyRateLimitTokenBoundaries:   make(map[string]bool),
+		dirtyRateLimitRequestBoundaries: make(map[string]bool),
+		vkMissNeg:                       make(map[string]time.Time),
+		vkMissInFlight:                  make(map[string]*vkMissCall),
+		vkIDMissNeg:                     make(map[string]time.Time),
+		vkIDMissInFlight:                make(map[string]*vkMissCall),
 	}
 
 	if configStore != nil {
@@ -330,6 +356,7 @@ func NewLocalGovernanceStore(ctx context.Context, logger schemas.Logger, configS
 		if err := store.loadFromDatabase(ctx); err != nil {
 			return nil, fmt.Errorf("failed to load initial data: %w", err)
 		}
+		store.setPullWatermarks(ctx)
 	} else {
 		if err := store.loadFromConfigMemory(ctx, governanceConfig); err != nil {
 			return nil, fmt.Errorf("failed to load governance data from config memory: %w", err)
@@ -455,6 +482,7 @@ func (gs *LocalGovernanceStore) UpsertBudgetConfig(ctx context.Context, budgetID
 		merged := *config
 		merged.CurrentUsage = old.CurrentUsage
 		merged.LastReset = old.LastReset
+		merged.ResetGen = old.ResetGen
 		if adoptCalendar {
 			merged.AdoptCalendarAlignment(time.Now())
 		}
@@ -494,6 +522,7 @@ func (gs *LocalGovernanceStore) DeleteBudget(ctx context.Context, budgetID strin
 	gs.budgets.Delete(budgetID)
 	// Clean up LastDB baselines so the gossip delta doesn't carry stale entries.
 	delete(gs.LastDBUsagesBudgets, budgetID)
+	delete(gs.dirtyBudgetBoundaries, budgetID)
 	// A dump holding this budget in an earlier snapshot must not resurrect its row.
 	gs.markBudgetResetLocked(budgetID)
 	gs.LastDBUsagesBudgetsMu.Unlock()
@@ -649,6 +678,8 @@ func (gs *LocalGovernanceStore) DeleteRateLimit(ctx context.Context, rateLimitID
 	// Clean up LastDB baselines so the gossip delta doesn't carry stale entries.
 	delete(gs.LastDBUsagesRequestsRateLimits, rateLimitID)
 	delete(gs.LastDBUsagesTokensRateLimits, rateLimitID)
+	delete(gs.dirtyRateLimitRequestBoundaries, rateLimitID)
+	delete(gs.dirtyRateLimitTokenBoundaries, rateLimitID)
 	// A dump holding this rate limit in an earlier snapshot must not resurrect its row.
 	gs.markRateLimitResetLocked(rateLimitID)
 }
@@ -779,6 +810,7 @@ func (gs *LocalGovernanceStore) BumpBudgetUsage(ctx context.Context, budgetID st
 		if swapped {
 			gs.LastDBUsagesBudgets[budgetID] = 0
 			gs.markBudgetResetLocked(budgetID)
+			gs.markDirtyBudgetBoundaryLocked(budgetID, true, *target)
 		}
 		gs.LastDBUsagesBudgetsMu.Unlock()
 		if swapped {
@@ -853,9 +885,11 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 		if swapped {
 			if tokenNewLastReset != nil {
 				gs.LastDBUsagesTokensRateLimits[rateLimitID] = 0
+				gs.markDirtyRateLimitTokenBoundaryLocked(rateLimitID, true)
 			}
 			if requestNewLastReset != nil {
 				gs.LastDBUsagesRequestsRateLimits[rateLimitID] = 0
+				gs.markDirtyRateLimitRequestBoundaryLocked(rateLimitID, true)
 			}
 			gs.markRateLimitResetLocked(rateLimitID)
 		}
@@ -952,6 +986,7 @@ func (gs *LocalGovernanceStore) ResetBudgetAt(ctx context.Context, budgetID stri
 		if gs.budgets.CompareAndSwap(budgetID, raw, &clone) {
 			gs.LastDBUsagesBudgets[budgetID] = 0
 			gs.markBudgetResetLocked(budgetID)
+			gs.markDirtyBudgetBoundaryLocked(budgetID, true, newLastReset)
 			return &clone, true
 		}
 	}
@@ -1015,9 +1050,11 @@ func (gs *LocalGovernanceStore) ResetRateLimitAt(ctx context.Context, rateLimitI
 		if gs.rateLimits.CompareAndSwap(rateLimitID, raw, &clone) {
 			if tokenReset {
 				gs.LastDBUsagesTokensRateLimits[rateLimitID] = 0
+				gs.markDirtyRateLimitTokenBoundaryLocked(rateLimitID, true)
 			}
 			if requestReset {
 				gs.LastDBUsagesRequestsRateLimits[rateLimitID] = 0
+				gs.markDirtyRateLimitRequestBoundaryLocked(rateLimitID, true)
 			}
 			gs.markRateLimitResetLocked(rateLimitID)
 			return &RateLimitReset{TableRateLimit: &clone, tokenReset: tokenReset, requestReset: requestReset}, true
@@ -1488,7 +1525,7 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 func (gs *LocalGovernanceStore) GetVirtualKey(ctx context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool) {
 	value, exists := gs.virtualKeys.Load(vkValue)
 	if !exists || value == nil {
-		return nil, false
+		return gs.loadVirtualKeyOnMiss(ctx, vkValue)
 	}
 	vk, ok := value.(*configstoreTables.TableVirtualKey)
 	if !ok || vk == nil {
@@ -1523,7 +1560,7 @@ func (gs *LocalGovernanceStore) GetVirtualKey(ctx context.Context, vkValue strin
 func (gs *LocalGovernanceStore) GetVirtualKeyByID(ctx context.Context, vkID string) (*configstoreTables.TableVirtualKey, bool) {
 	value, exists := gs.virtualKeysByID.Load(vkID)
 	if !exists || value == nil {
-		return nil, false
+		return gs.loadVirtualKeyByIDOnMiss(ctx, vkID)
 	}
 	vk, ok := value.(*configstoreTables.TableVirtualKey)
 	if !ok || vk == nil {
@@ -2372,11 +2409,14 @@ func (gs *LocalGovernanceStore) storeVirtualKey(value string, vk *configstoreTab
 	gs.virtualKeys.Store(value, vk)
 	if vk != nil && vk.ID != "" {
 		gs.virtualKeysByID.Store(vk.ID, vk)
+		gs.clearVKIDMissNegativeCache(vk.ID)
 	}
+	gs.clearVKMissNegativeCache(value)
 	// Register an active grace-period previous value as a second key onto the
 	// same object, so a rotated-out value keeps authenticating until expiry.
 	if vk != nil && vk.HasActivePreviousValue(time.Now()) {
 		if prev := vk.PreviousValue.GetValue(); prev != "" && prev != value {
+			gs.clearVKMissNegativeCache(prev)
 			// Never displace the key that owns this value as its CURRENT
 			// credential. The previous-value hash index is deliberately
 			// non-unique, so a retired value can equal another key's live
@@ -3029,7 +3069,7 @@ func (gs *LocalGovernanceStore) resetExpiredBudgetFromSnapshot(ctx context.Conte
 // Returns the reset snapshot and true, or (nil, false) when the budget is unknown.
 func (gs *LocalGovernanceStore) ResetBudgetUsageInMemory(ctx context.Context, budgetID string) (*configstoreTables.TableBudget, bool) {
 	gs.LastDBUsagesBudgetsMu.Lock()
-	reset, ok := gs.RebaseBudget(ctx, budgetID, 0, nil)
+	reset, ok := gs.resetBudgetUsageAndBumpGenLocked(budgetID)
 	if !ok {
 		gs.LastDBUsagesBudgetsMu.Unlock()
 		return nil, false
@@ -3072,6 +3112,9 @@ func (gs *LocalGovernanceStore) AdoptCalendarAlignmentInMemory(ctx context.Conte
 		}
 		clone.RefreshOverrideCyclesRemaining()
 		if gs.budgets.CompareAndSwap(budgetID, raw, &clone) {
+			gs.LastDBUsagesBudgetsMu.Lock()
+			gs.markDirtyBudgetBoundaryLocked(budgetID, false, clone.LastReset)
+			gs.LastDBUsagesBudgetsMu.Unlock()
 			gs.logger.Debug(fmt.Sprintf("Adopted budget %s onto its calendar boundary %s (usage %.2f preserved)",
 				budgetID, clone.LastReset, clone.CurrentUsage))
 			return true
@@ -3097,6 +3140,20 @@ func (gs *LocalGovernanceStore) AdoptRateLimitCalendarAlignmentInMemory(ctx cont
 			return false
 		}
 		if gs.rateLimits.CompareAndSwap(rateLimitID, raw, &clone) {
+			tokMoved := !sameBoundary(clone.TokenLastReset, old.TokenLastReset)
+			reqMoved := !sameBoundary(clone.RequestLastReset, old.RequestLastReset)
+			if tokMoved || reqMoved {
+				gs.LastDBUsagesRateLimitsRequestsMu.Lock()
+				gs.LastDBUsagesRateLimitsTokensMu.Lock()
+				if tokMoved {
+					gs.markDirtyRateLimitTokenBoundaryLocked(rateLimitID, false)
+				}
+				if reqMoved {
+					gs.markDirtyRateLimitRequestBoundaryLocked(rateLimitID, false)
+				}
+				gs.LastDBUsagesRateLimitsTokensMu.Unlock()
+				gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
+			}
 			gs.logger.Debug(fmt.Sprintf("Adopted rate limit %s onto its calendar boundaries (token %s, request %s)",
 				rateLimitID, clone.TokenLastReset, clone.RequestLastReset))
 			return true
@@ -3298,11 +3355,13 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgets(ctx context.Context, resetBu
 	// next sweep re-applies whatever did not land.
 	for start := 0; start < len(rows); start += dumpBatchSize {
 		end := min(start+dumpBatchSize, len(rows))
+		chunk := rows[start:end]
 		if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return gs.writeBudgetBatch(ctx, tx, rows[start:end], "<")
+			return gs.writeBudgetBatch(ctx, tx, chunk, "<")
 		}); err != nil {
 			return fmt.Errorf("failed to persist budget resets to database: %w", err)
 		}
+		gs.clearDirtyBudgetBoundaries(chunk)
 	}
 
 	return nil
@@ -3338,9 +3397,10 @@ func (gs *LocalGovernanceStore) ResetExpiredRateLimits(ctx context.Context, rese
 		usageColumn    string
 		boundaryColumn string
 		rows           []rateLimitBoundaryRow
+		isToken        bool
 	}{
-		{"token_current_usage", "token_last_reset", tokenRows},
-		{"request_current_usage", "request_last_reset", requestRows},
+		{"token_current_usage", "token_last_reset", tokenRows, true},
+		{"request_current_usage", "request_last_reset", requestRows, false},
 	}
 	for _, dimension := range dimensions {
 		for start := 0; start < len(dimension.rows); start += dumpBatchSize {
@@ -3350,6 +3410,11 @@ func (gs *LocalGovernanceStore) ResetExpiredRateLimits(ctx context.Context, rese
 				return gs.resetRateLimitDimensionBatch(ctx, tx, dimension.usageColumn, dimension.boundaryColumn, batch)
 			}); err != nil {
 				return fmt.Errorf("failed to persist rate limit resets to database: %w", err)
+			}
+			if dimension.isToken {
+				gs.clearDirtyRateLimitBoundaries(batch, nil)
+			} else {
+				gs.clearDirtyRateLimitBoundaries(nil, batch)
 			}
 		}
 	}
@@ -3507,6 +3572,7 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 				Updates(map[string]interface{}{
 					"current_usage": row.CurrentUsage,
 					"last_reset":    row.LastReset,
+					"updated_at":    time.Now().UTC(),
 				}).Error; err != nil {
 				return fmt.Errorf("failed to update budget %s: %w", row.ID, err)
 			}
@@ -3539,7 +3605,7 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 
 	var usageSQL strings.Builder
 	usageArgs := make([]any, 0, len(batch)*3)
-	usageSQL.WriteString("UPDATE " + table + " AS t SET current_usage = v.cu, last_reset = v.lr FROM (VALUES ")
+	usageSQL.WriteString("UPDATE " + table + " AS t SET current_usage = v.cu, last_reset = v.lr, updated_at = NOW() FROM (VALUES ")
 	for i, row := range batch {
 		if i > 0 {
 			usageSQL.WriteString(",")
@@ -3584,6 +3650,7 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 				Updates(map[string]interface{}{
 					usageColumn:    0,
 					boundaryColumn: row.Boundary,
+					"updated_at":   time.Now().UTC(),
 				}).Error; err != nil {
 				return fmt.Errorf("failed to reset rate limit %s %s: %w", row.ID, boundaryColumn, err)
 			}
@@ -3594,7 +3661,7 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 	var sb strings.Builder
 	args := make([]any, 0, len(batch)*2)
 	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
-		usageColumn + " = 0, " + boundaryColumn + " = v.b FROM (VALUES ")
+		usageColumn + " = 0, " + boundaryColumn + " = v.b, updated_at = NOW() FROM (VALUES ")
 	for i, row := range batch {
 		if i > 0 {
 			sb.WriteString(",")
@@ -3613,6 +3680,11 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 func (gs *LocalGovernanceStore) DumpRateLimits(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) error {
 	if gs.configStore == nil {
 		return nil
+	}
+	// When no Enterprise gossip baselines are provided, use atomic DB delta sync
+	// so multiple OSS instances sharing PostgreSQL never overwrite one another.
+	if tokenBaselines == nil && requestBaselines == nil {
+		return gs.syncRateLimitsWithDB(ctx)
 	}
 	// This is to prevent nil pointer dereference
 	if tokenBaselines == nil {
@@ -3692,6 +3764,11 @@ func (gs *LocalGovernanceStore) DumpRateLimits(ctx context.Context, tokenBaselin
 func (gs *LocalGovernanceStore) DumpBudgets(ctx context.Context, baselines map[string]float64) error {
 	if gs.configStore == nil {
 		return nil
+	}
+	// When no Enterprise gossip baselines are provided, use atomic DB delta sync
+	// so multiple OSS instances sharing PostgreSQL never overwrite one another.
+	if baselines == nil {
+		return gs.syncBudgetsWithDB(ctx)
 	}
 	rows, gens := gs.snapshotBudgetRows(baselines)
 	return gs.writeBudgetRows(ctx, rows, gens)

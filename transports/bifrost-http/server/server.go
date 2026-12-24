@@ -264,6 +264,10 @@ type BifrostHTTPServer struct {
 	Ctx    *schemas.BifrostContext
 	cancel context.CancelFunc
 
+	nodeID            string
+	clusterSyncCancel context.CancelFunc
+	clusterSyncWg     sync.WaitGroup
+
 	Version   string
 	UIContent embed.FS
 
@@ -409,6 +413,7 @@ func SetLogger(l schemas.Logger) {
 // NewBifrostHTTPServer creates a new instance of BifrostHTTPServer.
 func NewBifrostHTTPServer(version string, uiContent embed.FS) *BifrostHTTPServer {
 	return &BifrostHTTPServer{
+		nodeID:         uuid.NewString(),
 		Version:        version,
 		UIContent:      uiContent,
 		Port:           DefaultPort,
@@ -834,6 +839,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string) (*t
 		return virtualKey, fmt.Errorf("failed to reload VK-scoped model configs for VK %s: %w", id, err)
 	}
 	s.applyVirtualKeyReload(ctx, governancePlugin.GetGovernanceStore(), virtualKey, mcs)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "vk", ID: id, Op: "reload"})
 	return virtualKey, nil
 }
 
@@ -922,6 +928,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string)
 	for id := range seen {
 		logger.Debug("virtual key %s not found during batched reload; skipping", id)
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "vks", IDs: unique, Op: "reload"})
 	return nil
 }
 
@@ -1009,6 +1016,13 @@ func (s *BifrostHTTPServer) ResetBudgetUsageInMemory(ctx context.Context, owner 
 			logger.Debug("budget %s not present in the governance store; skipping usage reset", budgetID)
 		}
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{
+		Kind:      "budget_reset",
+		IDs:       budgetIDs,
+		Op:        "reset",
+		OwnerKind: string(owner.Kind),
+		OwnerID:   owner.ID,
+	})
 	return nil
 }
 
@@ -1071,6 +1085,7 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 	s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
 	s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "vk", ID: id, Op: "remove"})
 	return nil
 }
 
@@ -1088,6 +1103,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string) (*tables.
 	}
 	// Add to in-memory store
 	governancePlugin.GetGovernanceStore().UpdateTeamInMemory(ctx, preloadedTeam, nil)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "team", ID: id, Op: "reload"})
 	return preloadedTeam, nil
 }
 
@@ -1109,6 +1125,7 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 		return nil
 	}
 	governancePlugin.GetGovernanceStore().DeleteTeamInMemory(ctx, id)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "team", ID: id, Op: "remove"})
 	return nil
 }
 
@@ -1124,6 +1141,7 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string) (*tab
 	}
 	// Add to in-memory store
 	governancePlugin.GetGovernanceStore().UpdateCustomerInMemory(ctx, preloadedCustomer, nil)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "customer", ID: id, Op: "reload"})
 	return preloadedCustomer, nil
 }
 
@@ -1145,6 +1163,7 @@ func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error
 		return nil
 	}
 	governancePlugin.GetGovernanceStore().DeleteCustomerInMemory(ctx, id)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "customer", ID: id, Op: "remove"})
 	return nil
 }
 
@@ -1181,6 +1200,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string) (*
 	}
 	// Update in memory and get back the potentially modified model config
 	updatedMC := governancePlugin.GetGovernanceStore().UpdateModelConfigInMemory(ctx, preloadedMC)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "model_config", ID: id, Op: "reload"})
 	if updatedMC == nil {
 		return preloadedMC, nil
 	}
@@ -1195,6 +1215,7 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 		return err
 	}
 	governancePlugin.GetGovernanceStore().DeleteModelConfigInMemory(ctx, id)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "model_config", ID: id, Op: "remove"})
 	return nil
 }
 
@@ -1287,6 +1308,7 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		s.Config.ModelCatalog.RetainLiveKeys(provider, keep)
 		s.RefreshLiveModelsForProvider(ctx, provider, inMemoryKeys)
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload", IsNew: isNew})
 	return updatedProvider, nil
 }
 
@@ -1322,6 +1344,7 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 	s.Config.ModelCatalog.InvalidateLiveProvider(provider)
 	s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
 	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "remove"})
 
 	return nil
 }
@@ -1542,6 +1565,7 @@ func (s *BifrostHTTPServer) ReloadRoutingRule(ctx context.Context, id string) er
 	if err := routingPlugin.GetRuleStore().UpsertRule(ctx, rule); err != nil {
 		return fmt.Errorf("failed to update routing rule in rule store: %w", err)
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "routing_rule", ID: id, Op: "reload"})
 	return nil
 }
 
@@ -1554,6 +1578,7 @@ func (s *BifrostHTTPServer) RemoveRoutingRule(ctx context.Context, id string) er
 	if err := routingPlugin.GetRuleStore().DeleteRule(ctx, id); err != nil {
 		return fmt.Errorf("failed to delete routing rule from rule store: %w", err)
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "routing_rule", ID: id, Op: "remove"})
 	return nil
 }
 
@@ -1791,6 +1816,7 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 			logger.Warn("failed to sync MCP max protocol version during client config reload: %v", err)
 		}
 	}
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "client_config", Op: "reload"})
 	return nil
 }
 
@@ -4105,6 +4131,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// upstream starts serving mid-uptime stays invisible until a restart or a
 	// key edit, since nothing else re-fetches list-models.
 	s.RestartLiveModelRefresher(s.Ctx)
+	s.startClusterSync(s.Ctx)
 	return nil
 }
 
@@ -4308,6 +4335,8 @@ func (s *BifrostHTTPServer) Start() error {
 			}
 			logger.Info("stopping live model refresher...")
 			s.stopLiveModelRefresher()
+			logger.Info("stopping cluster sync listener...")
+			s.stopClusterSync()
 			if s.SidekiqRunner != nil {
 				logger.Info("stopping sidekiq runner...")
 				s.SidekiqRunner.Shutdown()
@@ -4367,6 +4396,7 @@ func (s *BifrostHTTPServer) cleanupAfterServeError() {
 	if s.skillsServingHandler != nil {
 		s.skillsServingHandler.Close()
 	}
+	s.stopClusterSync()
 	s.stopClientGateways()
 }
 

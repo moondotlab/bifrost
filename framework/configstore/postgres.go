@@ -83,7 +83,10 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 	storehooks.PoolOpened(storehooks.RoleConfig, db)
 	logger.Info("configstore: runtime connection pool ready")
 
-	d := &RDBConfigStore{logger: logger}
+	d := &RDBConfigStore{
+		logger:    logger,
+		listenDSN: postgresconn.WithApplicationName(postgresconn.BuildDSN(config), "bifrost-cluster-listen"),
+	}
 	d.db.Store(db)
 
 	// migrateOnFreshFn: downstream consumers (e.g. bifrost-enterprise) run
