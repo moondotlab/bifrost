@@ -94,7 +94,7 @@ type UsageTracker struct {
 }
 
 const (
-	workerInterval = 10 * time.Second
+	workerInterval = 3 * time.Second
 	// billedEntryTTL bounds the idempotency set. It must comfortably exceed the
 	// lifetime of a single logical request (max retries × backoff + stream idle
 	// timeout); 5 minutes is well beyond any real request.

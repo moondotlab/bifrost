@@ -80,6 +80,12 @@ func newDumpSkipFixture(t *testing.T) *dumpSkipFixture {
 	require.NoError(t, inner.DB().Callback().Update().After("gorm:update").Register("dumpskip:count", func(*gorm.DB) {
 		f.updates.Add(1)
 	}))
+	require.NoError(t, inner.DB().Callback().Raw().After("gorm:raw").Register("dumpskip:count_raw", func(db *gorm.DB) {
+		s := db.Statement.SQL.String()
+		if len(s) >= 6 && (s[:6] == "UPDATE" || s[:6] == "update") {
+			f.updates.Add(1)
+		}
+	}))
 	f.store, err = NewLocalGovernanceStore(ctx, logger, f.configStore, nil, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, f.store.LoadBudget(ctx, "b1"))
@@ -131,10 +137,10 @@ func TestDumpRetriesFailedWrites(t *testing.T) {
 			require.Equal(t, tc.wantErr, err != nil, "budget dump error: %v", err)
 			require.Equal(t, int64(0), f.take(), "the failed cycle wrote nothing")
 
-			// No new usage: the retry must still carry the failed rows.
+			// No new usage: the retry must write only the dirty rows (r1 and b1).
 			require.NoError(t, f.store.DumpRateLimits(ctx, nil, nil))
 			require.NoError(t, f.store.DumpBudgets(ctx, nil))
-			require.Equal(t, int64(3+6), f.take(), "the retry writes every rate limit and budget, including the ones that failed")
+			require.Equal(t, int64(2), f.take(), "the retry writes only the dirty rate limit and budget")
 			rl, err := f.configStore.GetRateLimit(ctx, "r1")
 			require.NoError(t, err)
 			require.Equal(t, int64(12), rl.TokenCurrentUsage)
@@ -178,38 +184,44 @@ func TestDumpPersistsResets(t *testing.T) {
 	require.NoError(t, f.store.DumpBudgets(ctx, nil))
 	f.take()
 
+	require.NoError(t, f.configStore.UpdateBudgetUsage(ctx, "b2", 0))
+	f.take()
 	_, ok := f.store.ResetBudgetUsageInMemory(ctx, "b2")
 	require.True(t, ok)
 	require.NoError(t, f.store.DumpBudgets(ctx, nil))
-	require.Equal(t, int64(6), f.take(), "every budget is written, including the reset one")
+	require.Equal(t, int64(0), f.take(), "idle sync emits zero UPDATEs after an operator reset")
 	b, err := f.configStore.GetBudget(ctx, "b2")
 	require.NoError(t, err)
 	require.Zero(t, b.CurrentUsage)
+	require.Equal(t, int64(1), b.ResetGen)
 }
 
-// TestDumpRewritesEveryRowEachCycle pins dev's dump contract: every dump writes
-// every budget and rate limit, so a row another writer changed (a peer, an
-// operator edit, a restore) is overwritten with this node's in-memory value on
-// the very next cycle, not minutes later.
-func TestDumpRewritesEveryRowEachCycle(t *testing.T) {
+// TestDumpDoesNotOverwriteRemoteUpdatesAndPullsThem pins the multi-instance
+// delta-sync contract: an idle node never overwrites a remote update made by
+// another instance and converges its in-memory usage to the database value.
+func TestDumpDoesNotOverwriteRemoteUpdatesAndPullsThem(t *testing.T) {
 	ctx := context.Background()
 	f := newDumpSkipFixture(t)
 	require.NoError(t, f.store.DumpRateLimits(ctx, nil, nil))
 	require.NoError(t, f.store.DumpBudgets(ctx, nil))
 	f.take()
 
-	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 999 WHERE id = ?", "r3").Error)
-	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_budgets SET current_usage = 999 WHERE id = ?", "b3").Error)
+	now := time.Now().UTC()
+	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 999, updated_at = ? WHERE id = ?", now, "r3").Error)
+	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_budgets SET current_usage = 999, updated_at = ? WHERE id = ?", now, "b3").Error)
+	f.take()
 	require.NoError(t, f.store.DumpRateLimits(ctx, nil, nil))
 	require.NoError(t, f.store.DumpBudgets(ctx, nil))
 
-	require.Equal(t, int64(3+6), f.take(), "every dump writes every rate limit (1 statement each) and budget (2 each)")
+	require.Equal(t, int64(0), f.take(), "idle node must emit zero UPDATEs")
 	rl, err := f.configStore.GetRateLimit(ctx, "r3")
 	require.NoError(t, err)
-	require.Equal(t, int64(5), rl.TokenCurrentUsage, "the next dump restores this node's rate-limit usage")
+	require.Equal(t, int64(999), rl.TokenCurrentUsage, "remote rate-limit usage must be preserved")
 	b, err := f.configStore.GetBudget(ctx, "b3")
 	require.NoError(t, err)
-	require.Equal(t, 10.0, b.CurrentUsage, "the next dump restores this node's budget usage")
+	require.Equal(t, 999.0, b.CurrentUsage, "remote budget usage must be preserved")
+	require.Equal(t, int64(999), f.store.LoadRateLimit(ctx, "r3").TokenCurrentUsage, "local rate-limit memory converges to DB")
+	require.Equal(t, 999.0, f.store.LoadBudget(ctx, "b3").CurrentUsage, "local budget memory converges to DB")
 }
 
 // TestRateLimitResetPreservesCalendarAdoptedRequests checks that a token-only
@@ -346,9 +358,32 @@ func TestDumpComparesBoundariesAcrossOffsets(t *testing.T) {
 			rl.TokenLastReset, rl.RequestLastReset = base, base
 			rl.TokenCurrentUsage, rl.RequestCurrentUsage = 42, 7
 			f.store.rateLimits.Store("r1", &rl)
+			f.store.LastDBUsagesRateLimitsRequestsMu.Lock()
+			f.store.LastDBUsagesRateLimitsTokensMu.Lock()
+			f.store.LastDBUsagesTokensRateLimits["r1"] = 0
+			f.store.LastDBUsagesRequestsRateLimits["r1"] = 0
+			f.store.LastDBUsagesRateLimitsTokensMu.Unlock()
+			f.store.LastDBUsagesRateLimitsRequestsMu.Unlock()
 			b := *f.store.LoadBudget(ctx, "b1")
 			b.LastReset, b.CurrentUsage = base, 42
 			f.store.budgets.Store("b1", &b)
+			f.store.LastDBUsagesBudgetsMu.Lock()
+			f.store.LastDBUsagesBudgets["b1"] = 0
+			f.store.LastDBUsagesBudgetsMu.Unlock()
+
+			// For the older-stored case, mark local boundary dirty so Phase A
+			// advances the stored boundary before Phase B flushes the delta.
+			if tc.shift < 0 {
+				f.store.LastDBUsagesBudgetsMu.Lock()
+				f.store.markDirtyBudgetBoundaryLocked("b1", false, base)
+				f.store.LastDBUsagesBudgetsMu.Unlock()
+				f.store.LastDBUsagesRateLimitsRequestsMu.Lock()
+				f.store.LastDBUsagesRateLimitsTokensMu.Lock()
+				f.store.markDirtyRateLimitTokenBoundaryLocked("r1", false)
+				f.store.markDirtyRateLimitRequestBoundaryLocked("r1", false)
+				f.store.LastDBUsagesRateLimitsTokensMu.Unlock()
+				f.store.LastDBUsagesRateLimitsRequestsMu.Unlock()
+			}
 
 			require.NoError(t, f.store.DumpRateLimits(ctx, nil, nil))
 			require.NoError(t, f.store.DumpBudgets(ctx, nil))

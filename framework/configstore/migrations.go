@@ -618,6 +618,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_virtual_mcp_config_issues_column"}, run: migrationAddVirtualMCPConfigIssuesColumn},
 	{IDs: []string{"add_compat_learn_unsupported_params_column"}, run: migrationAddCompatLearnUnsupportedParamsColumn},
 	{IDs: []string{"backfill_compat_learn_unsupported_params"}, run: migrationBackfillCompatLearnUnsupportedParams},
+	{IDs: []string{"add_budget_reset_gen_column"}, run: migrationAddBudgetResetGenColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18018,6 +18019,28 @@ func migrationAddVirtualMCPConfigIssuesColumn(ctx context.Context, db *gorm.DB, 
 		Rollback: func(tx *gorm.DB) error {
 			// Reversible: the column is display-only and rewritten at every config.json load.
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableVirtualMCP{}, "config_issues")
+		},
+	})
+}
+
+// migrationAddBudgetResetGenColumn adds governance_budgets.reset_gen, which increments
+// on explicit operator usage resets (where last_reset stays unchanged) so peer nodes
+// flushing pre-reset deltas cannot re-add cleared spend on top of zero.
+func migrationAddBudgetResetGenColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_budget_reset_gen_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableBudget{}, "reset_gen")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableBudget{}, "reset_gen")
 		},
 	})
 }

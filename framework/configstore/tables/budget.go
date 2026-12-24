@@ -44,6 +44,11 @@ type TableBudget struct {
 	LastReset     time.Time `gorm:"index" json:"last_reset"`                         // Last time budget was reset
 	CurrentUsage  float64   `gorm:"default:0" json:"current_usage"`                  // Current usage in dollars
 
+	// ResetGen increments on every explicit operator usage reset (which leaves
+	// LastReset unchanged) so peer nodes flushing pre-reset deltas cannot re-add
+	// cleared spend on top of zero.
+	ResetGen int64 `gorm:"not null;default:0" json:"-"`
+
 	// OverrideAmount is added to MaxLimit while the override is active.
 	OverrideAmount float64 `gorm:"not null;default:0" json:"override_amount,omitempty"`
 	// OverrideMode distinguishes finite cycle-based overrides from permanent overrides.

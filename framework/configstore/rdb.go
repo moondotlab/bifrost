@@ -43,6 +43,7 @@ type RDBConfigStore struct {
 	logger           schemas.Logger
 	migrateOnFreshFn func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error
 	refreshPoolFn    func(ctx context.Context) error
+	listenDSN        string
 }
 
 // getWeight safely dereferences a *float64 weight pointer, returning 1.0 as default if nil.
@@ -6424,11 +6425,18 @@ func (s *RDBConfigStore) UpdateBudgetUsage(ctx context.Context, id string, curre
 	if len(tx) > 0 && tx[0] != nil {
 		db = tx[0]
 	}
+	updates := map[string]interface{}{
+		"current_usage": currentUsage,
+		"updated_at":    time.Now().UTC(),
+	}
+	if currentUsage == 0 {
+		updates["reset_gen"] = gorm.Expr("reset_gen + 1")
+	}
 	result := db.WithContext(ctx).
 		Session(&gorm.Session{SkipHooks: true}).
 		Model(&tables.TableBudget{}).
 		Where("id = ?", id).
-		Update("current_usage", currentUsage)
+		Updates(updates)
 	if result.Error != nil {
 		return s.parseGormError(result.Error)
 	}
@@ -6452,6 +6460,7 @@ func (s *RDBConfigStore) UpdateRateLimitUsage(ctx context.Context, id string, to
 		Updates(map[string]interface{}{
 			"token_current_usage":   tokenCurrentUsage,
 			"request_current_usage": requestCurrentUsage,
+			"updated_at":            time.Now().UTC(),
 		})
 	if result.Error != nil {
 		return s.parseGormError(result.Error)
