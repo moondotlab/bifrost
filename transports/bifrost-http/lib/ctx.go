@@ -640,8 +640,10 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		if keyStr == "x-bf-session-id" {
 			return true
 		}
-		// Session stickiness: per-request TTL override (duration string or seconds integer)
+		// Session stickiness: per-request TTL override (duration string or seconds integer).
+		// Clamped to 24h so callers cannot pin entries in KVStore indefinitely.
 		if keyStr == "x-bf-session-ttl" {
+			const maxSessionTTL = 24 * time.Hour
 			valueStr := strings.TrimSpace(string(value))
 			var ttlDuration time.Duration
 			var err error
@@ -652,6 +654,9 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 				}
 			}
 			if err == nil && ttlDuration > 0 {
+				if ttlDuration > maxSessionTTL {
+					ttlDuration = maxSessionTTL
+				}
 				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
 			}
 			return true

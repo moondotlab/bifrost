@@ -9262,13 +9262,34 @@ func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigDat
 	return nil
 }
 
-// initKVStore initializes the kvstore for the config
+// initKVStore initializes the kvstore for the config. When BIFROST_KVSTORE_REDIS_ADDRS
+// is set (comma-separated host:port list), a shared Redis / Redis Cluster backend is used;
+// otherwise a bounded in-memory store is created.
 func initKVStore(config *Config) error {
-	var err error
-	config.KVStore, err = kvstore.New(kvstore.Config{
+	cfg := kvstore.Config{
 		DefaultTTL:      30 * time.Minute,
 		CleanupInterval: 1 * time.Minute,
-	})
+		MaxEntries:      100000,
+	}
+	if rawAddrs := strings.TrimSpace(os.Getenv("BIFROST_KVSTORE_REDIS_ADDRS")); rawAddrs != "" {
+		db := 0
+		if rawDB := strings.TrimSpace(os.Getenv("BIFROST_KVSTORE_REDIS_DB")); rawDB != "" {
+			if parsed, err := strconv.Atoi(rawDB); err == nil && parsed >= 0 {
+				db = parsed
+			}
+		}
+		cfg.Redis = &kvstore.RedisConfig{
+			Addrs:        strings.Split(rawAddrs, ","),
+			ForceCluster: strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_KVSTORE_REDIS_CLUSTER")), "true"),
+			Password:     os.Getenv("BIFROST_KVSTORE_REDIS_PASSWORD"),
+			Username:     os.Getenv("BIFROST_KVSTORE_REDIS_USERNAME"),
+			DB:           db,
+			KeyPrefix:    strings.TrimSpace(os.Getenv("BIFROST_KVSTORE_REDIS_PREFIX")),
+			TLSEnabled:   strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_KVSTORE_REDIS_TLS")), "true"),
+		}
+	}
+	var err error
+	config.KVStore, err = kvstore.New(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize kvstore: %w", err)
 	}
@@ -10189,6 +10210,38 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 	delete(c.Providers, provider)
 	logger.Info("Removed provider: %s", provider)
 	return nil
+}
+
+// ReloadProviderFromConfigStore refreshes a single provider's configuration and
+// decrypted keys from ConfigStore into c.Providers without writing back to DB.
+// It returns the previous entry so callers can roll back if runtime update fails.
+func (c *Config) ReloadProviderFromConfigStore(ctx context.Context, provider schemas.ModelProvider) (prev configstore.ProviderConfig, existed bool, err error) {
+	if c.ConfigStore == nil {
+		return prev, false, fmt.Errorf("config store not initialized")
+	}
+	pc, err := c.ConfigStore.GetProviderConfig(ctx, provider)
+	if err != nil {
+		return prev, false, err
+	}
+	c.Mu.Lock()
+	if c.Providers == nil {
+		c.Providers = make(map[schemas.ModelProvider]configstore.ProviderConfig)
+	}
+	prev, existed = c.Providers[provider]
+	c.Providers[provider] = *pc
+	c.Mu.Unlock()
+	return prev, existed, nil
+}
+
+// RestoreProviderConfig rolls back a provider entry in c.Providers to its prior snapshot.
+func (c *Config) RestoreProviderConfig(provider schemas.ModelProvider, prev configstore.ProviderConfig, existed bool) {
+	c.Mu.Lock()
+	if existed {
+		c.Providers[provider] = prev
+	} else {
+		delete(c.Providers, provider)
+	}
+	c.Mu.Unlock()
 }
 
 // GetAllKeys returns the redacted keys

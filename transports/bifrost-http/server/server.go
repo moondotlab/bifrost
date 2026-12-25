@@ -304,6 +304,7 @@ type BifrostHTTPServer struct {
 	unsubscribeCaptureDeletes func()
 
 	WebSocketHandler     *handlers.WebSocketHandler
+	HealthHandler        *handlers.HealthHandler
 	NotificationService  *handlers.NotificationService
 	RSSFeedsHandler      *handlers.RSSFeedsHandler
 	WarpHandler          *handlers.WarpHandler
@@ -408,6 +409,32 @@ var logger schemas.Logger
 // SetLogger sets the logger for the server.
 func SetLogger(l schemas.Logger) {
 	logger = l
+}
+
+// runnerID returns a unique identifier for this server instance so Sidekiq and
+// webhook claim leases properly fence ownership across multi-instance nodes.
+func (s *BifrostHTTPServer) runnerID() string {
+	return defaultRunnerID(s.nodeID)
+}
+
+func defaultRunnerID(nodeID string) string {
+	short := nodeID
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if pod := strings.TrimSpace(os.Getenv("POD_NAME")); pod != "" {
+		if short != "" {
+			return pod + "-" + short
+		}
+		return pod
+	}
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		if short != "" {
+			return host + "-" + short
+		}
+		return host
+	}
+	return nodeID
 }
 
 // NewBifrostHTTPServer creates a new instance of BifrostHTTPServer.
@@ -1074,11 +1101,16 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 		}
 	}
 	if preloadedVk == nil {
-		// This could be broadcast message from other server, so we will just clean up in-memory store
+		// Clean up in-memory store. If this is NOT a remote cluster-sync replay,
+		// the caller deleted the DB row before calling RemoveVirtualKey, so we
+		// must still broadcast the removal so peer instances revoke the key.
 		governancePlugin.GetGovernanceStore().DeleteVirtualKeyInMemory(ctx, id)
 		s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
 		s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
 		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
+		if !isRemoteClusterSync(ctx) {
+			s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "vk", ID: id, Op: "remove"})
+		}
 		return nil
 	}
 	governancePlugin.GetGovernanceStore().DeleteVirtualKeyInMemory(ctx, id)
@@ -1223,7 +1255,6 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 // write that called it added the provider rather than edited one; the reload is the same either
 // way, and a server that wraps this one can tell an operator's edit apart by it.
 func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*tables.TableProvider, error) {
-	s.syncIgnoreProviderCost(provider)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -1233,6 +1264,19 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	if s.Client == nil {
 		return nil, fmt.Errorf("bifrost client not found")
 	}
+	if isRemoteClusterSync(ctx) {
+		prev, existed, err := s.Config.ReloadProviderFromConfigStore(ctx, provider)
+		if err != nil {
+			logger.Error("cluster sync: failed to reload provider %s from config store: %v", provider, err)
+			return nil, err
+		}
+		if err := s.Client.UpdateProvider(provider); err != nil {
+			s.Config.RestoreProviderConfig(provider, prev, existed)
+			logger.Error("cluster sync: failed to update provider %s in bifrost client: %v", provider, err)
+			return nil, err
+		}
+	}
+	s.syncIgnoreProviderCost(provider)
 
 	// Load provider from DB
 	providerInfo, err := s.Config.ConfigStore.GetProvider(ctx, provider)
@@ -1323,6 +1367,9 @@ func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvide
 
 // RemoveProvider removes a provider from the in-memory store
 func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
+	if isRemoteClusterSync(ctx) {
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true)
+	}
 	err := s.Client.RemoveProvider(provider)
 	if err != nil && !strings.Contains(err.Error(), "not found") {
 		logger.Error("failed to remove provider from client: %v", err)
@@ -1333,11 +1380,14 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 		logger.Error("failed to remove provider from config: %v. Client and config may be out of sync, please restart bifrost", err)
 		return fmt.Errorf("failed to remove provider from config: %w. Client and config may be out of sync, please restart bifrost", err)
 	}
-	governancePlugin, err := s.getGovernancePlugin()
-	if err != nil {
-		return err
+	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
+		governancePlugin, err := s.getGovernancePlugin()
+		if err != nil {
+			logger.Warn("governance plugin found but failed to get during provider removal: %v", err)
+		} else {
+			governancePlugin.GetGovernanceStore().DeleteProviderInMemory(ctx, string(provider))
+		}
 	}
-	governancePlugin.GetGovernanceStore().DeleteProviderInMemory(ctx, string(provider))
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
@@ -1371,9 +1421,11 @@ func (s *BifrostHTTPServer) OnKeyAdded(ctx context.Context, provider schemas.Mod
 	// scoped to a disabled key's ID, so it would just fail and fall back
 	// onto the (usually empty, for custom providers) static datasheet.
 	if !keyEnabled(key) {
+		s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload"})
 		return nil
 	}
 	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload"})
 	return nil
 }
 
@@ -1398,9 +1450,11 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 	// Skip the fetch for a disabled key — the invalidate above still clears
 	// its stale cached entries, but re-fetching would just fail against core.
 	if !keyEnabled(key) {
+		s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload"})
 		return nil
 	}
 	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload"})
 	return nil
 }
 
@@ -1417,6 +1471,7 @@ func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.M
 	}
 	setKeyConfig(s.Config.ModelCatalog, provider, keys, isKeylessProvider(provider, s.Config))
 	s.Config.ModelCatalog.InvalidateLive(provider, keyID)
+	s.publishClusterSyncEvent(ctx, clusterSyncEvent{Kind: "provider", ID: string(provider), Op: "reload"})
 	return nil
 }
 
@@ -3268,6 +3323,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	// Chaining all middlewares
 	// lib.ChainMiddlewares chains multiple middlewares together
 	healthHandler := handlers.NewHealthHandler(s.Config)
+	s.HealthHandler = healthHandler
 	providerHandler := handlers.NewProviderHandler(callbacks, s.Config, s.Client)
 	oauthHandler := handlers.NewOAuthHandler(s.Config.OAuthProvider, s.Client, s.Config, callbacks)
 	mcpHandler := handlers.NewMCPHandler(callbacks, callbacks, s.Client, s.Config, oauthHandler, callbacks)
@@ -3726,6 +3782,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	}
 	if s.Config.KVStore != nil {
 		integrations.RegisterKVDecoders(s.Config.KVStore)
+		handlers.RegisterKVDecoders(s.Config.KVStore)
 	}
 	// Outbound clients for non-inference traffic, built by LoadConfig on the global
 	// proxy it loaded.
@@ -3799,10 +3856,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("failed to instantiate plugins: %v", err)
 	}
 
-	// Initialize the webhook delivery dispatcher (requires both stores; the
+		// Initialize the webhook delivery dispatcher (requires both stores; the
 	// in-memory endpoint store on Config serves endpoint lookups).
 	if s.Config.LogsStore != nil && s.Config.ConfigStore != nil {
-		s.WebhookDispatcher = webhooks.NewDispatcher(ctx, "", s.Config.ClientConfig.WebhookConfig.DeliveryHistoryRetention(), s.Config.ConfigStore, s.Config.LogsStore, s.Config, logger, webhooks.WithHTTPClientFactory(s.HTTPClientFactory))
+		s.WebhookDispatcher = webhooks.NewDispatcher(ctx, s.runnerID(), s.Config.ClientConfig.WebhookConfig.DeliveryHistoryRetention(), s.Config.ConfigStore, s.Config.LogsStore, s.Config, logger, webhooks.WithHTTPClientFactory(s.HTTPClientFactory))
 		s.WebhookDispatcher.Start()
 		logger.Info("webhook dispatcher initialized")
 	}
@@ -3992,7 +4049,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 
 	// Initialize Sidekiq runner for background jobs
 	if s.Config != nil && s.Config.ConfigStore != nil {
-		s.SidekiqRunner = sidekiq.New(s.Config.ConfigStore, logger, 4, "")
+		s.SidekiqRunner = sidekiq.New(s.Config.ConfigStore, logger, 4, s.runnerID())
 		s.registerComplexitySuggestionsJob(s.SidekiqRunner)
 	}
 	// After the runner exists, so phrase suggestion runs are queued on it.
@@ -4252,6 +4309,15 @@ func (s *BifrostHTTPServer) Start() error {
 	select {
 	case sig := <-sigChan:
 		logger.Info("received signal %v, initiating graceful shutdown...", sig)
+		if s.HealthHandler != nil {
+			s.HealthHandler.SetDraining(true)
+		}
+		// Optional pre-drain delay keeps the listener open so /readyz can serve 503
+		// while load balancers/kube-proxy remove this pod from endpoints.
+		if preDrain := envSecondsDuration("BIFROST_PRE_SHUTDOWN_DELAY_SECONDS", 0); preDrain > 0 {
+			logger.Info("draining readiness for %s before closing listener...", preDrain)
+			time.Sleep(preDrain)
+		}
 		if s.IntegrationHandler != nil {
 			logger.Info("closing realtime transport sessions...")
 			s.IntegrationHandler.Close()
@@ -4265,15 +4331,22 @@ func (s *BifrostHTTPServer) Start() error {
 		if s.webrtcLiveHandler != nil {
 			s.webrtcLiveHandler.Close()
 		}
-		// Create shutdown context with timeout
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		// Perform graceful shutdown
-		if err := s.Server.Shutdown(); err != nil {
+		if s.WebSocketHandler != nil {
+			logger.Info("closing dashboard websocket sessions...")
+			s.WebSocketHandler.Stop()
+		}
+		httpShutdownTimeout := envPositiveSecondsDuration("BIFROST_SHUTDOWN_TIMEOUT_SECONDS", 30*time.Second)
+		// Perform graceful HTTP drain with context timeout so slow streams cannot hang until SIGKILL.
+		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+		if err := s.Server.ShutdownWithContext(httpShutdownCtx); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
 		}
+		httpCancel()
+		// Separate cleanup context so storage/log flushing gets its full window even if HTTP drain timed out.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		// After the server: an in-flight /v1/mcp call finishes its /api hop first.
 		// Bounded by the shutdown timeout, so a stuck /api handler cannot hold it.
 		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
@@ -4431,11 +4504,43 @@ func (s *BifrostHTTPServer) stopClientGateways() {
 // its size; parsed later from the stream, the file spills after 8 KB. RequestBodyMiddleware reads
 // every non-multipart body into memory as before and enforces MaxRequestBodySize, which a
 // streaming server no longer does itself.
+func envSecondsDuration(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec >= 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return fallback
+}
+
+func envPositiveSecondsDuration(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return fallback
+}
+
+func envNonNegativeInt(key string, fallback int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			return v
+		}
+	}
+	return fallback
+}
+
 func newFastHTTPServer(root fasthttp.RequestHandler, maxRequestBodySizeMB, readBufferSize int, warn func(format string, args ...any)) *fasthttp.Server {
 	return &fasthttp.Server{
 		Handler:                      root,
 		MaxRequestBodySize:           maxRequestBodySizeMB * 1024 * 1024,
 		ReadBufferSize:               readBufferSize,
+		ReadTimeout:                  envSecondsDuration("BIFROST_SERVER_READ_TIMEOUT_SECONDS", 30*time.Second),
+		IdleTimeout:                  envSecondsDuration("BIFROST_SERVER_IDLE_TIMEOUT_SECONDS", 60*time.Second),
+		TCPKeepalive:                 true,
+		TCPKeepalivePeriod:           30 * time.Second,
+		MaxConnsPerIP:                envNonNegativeInt("BIFROST_SERVER_MAX_CONNS_PER_IP", 0),
 		StreamRequestBody:            true,
 		DisablePreParseMultipartForm: true,
 		// Explain an oversized body (413 naming the configured limit) instead of fasthttp's generic 400.

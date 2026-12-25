@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -324,7 +327,7 @@ func (ep *clientGatewayEndpoint) handleDeviceAuthorization(ctx *fasthttp.Request
 		sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "server_error", "config store unavailable")
 		return
 	}
-	if !ep.deviceAuthLimiter.allow(ctx.RemoteIP().String(), time.Now()) {
+	if !ep.deviceAuthLimiter.allow(clientRateLimitKey(ctx), time.Now()) {
 		ctx.Response.Header.Set("Retry-After", "60")
 		sendOAuthError(ctx, fasthttp.StatusTooManyRequests, "slow_down", "too many sign-in attempts from this address; wait a minute and try again")
 		return
@@ -581,7 +584,7 @@ func (h *ClientGatewayHandler) handleDeviceVerify(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store unavailable")
 		return
 	}
-	if !h.verifyLimiter.allow(ctx.RemoteIP().String(), time.Now()) {
+	if !h.verifyLimiter.allow(clientRateLimitKey(ctx), time.Now()) {
 		ctx.Response.Header.Set("Retry-After", "60")
 		SendError(ctx, fasthttp.StatusTooManyRequests, "too many attempts from this address; wait a minute and try again")
 		return
@@ -914,10 +917,10 @@ const clientGatewayRateLimiterMaxKeys = 10000
 
 // ipRateLimiter is a fixed-window per-key counter for the unauthenticated
 // sign-in endpoints. It is per process: behind several replicas the effective
-// limit scales with the replica count, which is fine for abuse damping. Callers
-// key it by ctx.RemoteIP(), never by X-Forwarded-For: Bifrost has no
-// trusted-proxy setting, and a caller-controlled header would let anyone pick a
-// fresh bucket per request.
+// limit scales with the replica count, which is fine for abuse damping.
+// Callers key it via clientRateLimitKey, which defaults to ctx.RemoteIP() and
+// trusts X-Forwarded-For (right-to-left, validated IP) only when explicitly
+// opted in via BIFROST_TRUST_PROXY_HEADERS=true.
 //
 // Memory is bounded: expired windows are swept at most once per window (so a
 // request never pays for a full scan more often than that), and once maxKeys
@@ -936,6 +939,46 @@ type ipRateLimiter struct {
 type rateWindow struct {
 	start time.Time
 	count int
+}
+
+// clientRateLimitKey returns the IP key for rate limiting. By default it uses
+// ctx.RemoteIP(). When BIFROST_TRUST_PROXY_HEADERS=true (behind a trusted
+// Ingress/ALB/Envoy that appends the client IP on the right), it walks
+// X-Forwarded-For right-to-left by BIFROST_TRUSTED_PROXY_HOPS (default 1),
+// accepting only syntactically valid IPs so callers cannot spoof arbitrary keys
+// or exhaust ipRateLimiter.windows. Falls back to validated X-Real-IP, then
+// ctx.RemoteIP().
+func clientRateLimitKey(ctx *fasthttp.RequestCtx) string {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_TRUST_PROXY_HEADERS")), "true") {
+		hops := 1
+		if rawHops := strings.TrimSpace(os.Getenv("BIFROST_TRUSTED_PROXY_HOPS")); rawHops != "" {
+			if parsed, err := strconv.Atoi(rawHops); err == nil && parsed > 0 {
+				hops = parsed
+			}
+		}
+		if xff := strings.TrimSpace(string(ctx.Request.Header.Peek("X-Forwarded-For"))); xff != "" {
+			parts := strings.Split(xff, ",")
+			idx := len(parts) - hops
+			if idx < 0 {
+				idx = 0
+			}
+			if ip := parseValidIPString(parts[idx]); ip != "" {
+				return ip
+			}
+		}
+		if xri := parseValidIPString(string(ctx.Request.Header.Peek("X-Real-IP"))); xri != "" {
+			return xri
+		}
+	}
+	return ctx.RemoteIP().String()
+}
+
+func parseValidIPString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if parsed := net.ParseIP(trimmed); parsed != nil {
+		return parsed.String()
+	}
+	return ""
 }
 
 // newIPRateLimiter allows limit hits per key within each window.

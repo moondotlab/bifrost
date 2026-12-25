@@ -20,7 +20,12 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 		if operation == "" {
 			continue
 		}
-		values := make([]string, len(a2aMetricLabelNames))
+		var values []string
+		if p.lowCardinalityMode {
+			values = make([]string, 4)
+		} else {
+			values = make([]string, len(a2aMetricLabelNames))
+		}
 		values[0] = operation
 		values[1] = schemas.GetStringAttr(span.Attributes, schemas.AttrA2AMethodName)
 		values[2] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostA2AUpstreamTransport)
@@ -30,14 +35,16 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 				values[3] = "_OTHER"
 			}
 		}
-		for i, key := range []string{
-			schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
-			schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
-			schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
-			schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
-			schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
-		} {
-			values[i+4] = schemas.GetStringAttr(span.Attributes, key)
+		if !p.lowCardinalityMode {
+			for i, key := range []string{
+				schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
+				schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
+				schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
+				schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
+				schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
+			} {
+				values[i+4] = schemas.GetStringAttr(span.Attributes, key)
+			}
 		}
 		var seconds float64
 		if ms := schemas.GetIntAttr(span.Attributes, schemas.AttrBifrostA2AOperationDurationMs); ms > 0 {

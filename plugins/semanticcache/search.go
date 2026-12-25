@@ -35,7 +35,9 @@ func (plugin *Plugin) performDirectSearch(ctx *schemas.BifrostContext, state *ca
 
 	// All filters (cacheKey, provider, model, requestHash, paramsHash) are
 	// encoded into directCacheID, so a Get-by-ID is sufficient.
-	result, err := plugin.store.GetChunk(ctx, plugin.config.VectorStoreNamespace, directCacheID)
+	lookupCtx, cancel := context.WithTimeout(ctx, CacheConnectionTimeout)
+	defer cancel()
+	result, err := plugin.store.GetChunk(lookupCtx, plugin.config.VectorStoreNamespace, directCacheID)
 	if err != nil {
 		errMsg := strings.ToLower(err.Error())
 		isMiss := errors.Is(err, vectorstore.ErrNotFound) ||
@@ -90,7 +92,9 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, state *
 	}
 
 	selectFields := selectFieldsForRequest(req.RequestType)
-	results, err := plugin.store.GetNearest(ctx, plugin.config.VectorStoreNamespace, embedding, strictFilters, selectFields, cacheThreshold, 1)
+	lookupCtx, cancel := context.WithTimeout(ctx, CacheConnectionTimeout)
+	defer cancel()
+	results, err := plugin.store.GetNearest(lookupCtx, plugin.config.VectorStoreNamespace, embedding, strictFilters, selectFields, cacheThreshold, 1)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search semantic cache: %w", err)
 	}

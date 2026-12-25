@@ -55,8 +55,10 @@ func (a *Accumulator) processPassthroughStreamingResponse(ctx *schemas.BifrostCo
 			if accumulator.PassthroughChunks == nil {
 				accumulator.PassthroughChunks = make(map[int][]byte)
 			}
-			// Make a copy of the body bytes to avoid referencing pooled memory
-			accumulator.PassthroughChunks[chunkIndex] = bytes.Clone(result.PassthroughResponse.Body)
+			if !a.recordChunkBytes(accumulator, int64(len(result.PassthroughResponse.Body))) {
+				// Make a copy of the body bytes to avoid referencing pooled memory
+				accumulator.PassthroughChunks[chunkIndex] = bytes.Clone(result.PassthroughResponse.Body)
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fasthttp/router"
@@ -12,7 +13,8 @@ import (
 
 // HealthHandler manages HTTP requests for health checks.
 type HealthHandler struct {
-	config *lib.Config
+	config   *lib.Config
+	draining atomic.Bool
 }
 
 // NewHealthHandler creates a new health handler instance.
@@ -22,9 +24,42 @@ func NewHealthHandler(config *lib.Config) *HealthHandler {
 	}
 }
 
+// SetDraining marks the server as draining so readiness checks fail immediately
+// during graceful shutdown while liveness checks stay healthy.
+func (h *HealthHandler) SetDraining(draining bool) {
+	h.draining.Store(draining)
+}
+
 // RegisterRoutes registers the health-related routes.
 func (h *HealthHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	r.GET("/health", lib.ChainMiddlewares(h.getHealth, middlewares...))
+	r.GET("/livez", lib.ChainMiddlewares(h.getLivez, middlewares...))
+	r.GET("/readyz", lib.ChainMiddlewares(h.getReadyz, middlewares...))
+}
+
+// getLivez handles GET /livez - pure process liveness check with zero external I/O.
+func (h *HealthHandler) getLivez(ctx *fasthttp.RequestCtx) {
+	SendJSON(ctx, map[string]any{"status": "ok"})
+}
+
+// getReadyz handles GET /readyz - readiness check verifying draining state and
+// only critical config-store reachability (never non-critical log/vector stores).
+func (h *HealthHandler) getReadyz(ctx *fasthttp.RequestCtx) {
+	if h.draining.Load() {
+		SendJSONWithStatus(ctx, map[string]any{"status": "draining"}, fasthttp.StatusServiceUnavailable)
+		return
+	}
+	if h.config.ClientConfig.DisableDBPingsInHealth || h.config.ConfigStore == nil {
+		SendJSON(ctx, map[string]any{"status": "ok"})
+		return
+	}
+	reqCtx, cancel := RequestWorkContext(ctx, 3*time.Second)
+	defer cancel()
+	if err := h.config.ConfigStore.Ping(reqCtx); err != nil {
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
+		return
+	}
+	SendJSON(ctx, map[string]any{"status": "ok"})
 }
 
 // getHealth handles GET /api/health - Get the health status of the server.

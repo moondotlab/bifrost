@@ -33,9 +33,9 @@ func getPrometheusLabelValues(expectedLabels []string, headerValues map[string]s
 // - Custom dimension headers (x-bf-dim-*) — the canonical header prefix
 // Returns a map of all label values
 func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
-	path := string(ctx.Path())
-	// Prefer the matched route template over the raw path, whose embedded model names
-	// and resource IDs would explode metric cardinality.
+	// Never use raw caller paths on unmatched routes (404s, scanners) because
+	// arbitrary URLs explode Prometheus label cardinality.
+	path := "__unmatched__"
 	if route, ok := ctx.UserValue(string(schemas.BifrostContextKeyHTTPRoute)).(string); ok && route != "" {
 		path = route
 	}

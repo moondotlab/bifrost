@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -21,6 +24,19 @@ import (
 
 // websocketWriteTimeout bounds a single write to a client connection.
 const websocketWriteTimeout = 10 * time.Second
+
+// defaultMaxWebSocketClients caps concurrent dashboard /ws clients per instance.
+// Override with BIFROST_WS_MAX_CLIENTS.
+const defaultMaxWebSocketClients = 10000
+
+func maxWebSocketClients() int {
+	if raw := strings.TrimSpace(os.Getenv("BIFROST_WS_MAX_CLIENTS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			return v
+		}
+	}
+	return defaultMaxWebSocketClients
+}
 
 // errWebSocketClientClosed is returned when a write targets a client whose
 // connection has already been handed back to the transport.
@@ -75,6 +91,7 @@ type WebSocketHandler struct {
 	mu             sync.RWMutex
 	stopChan       chan struct{} // Channel to signal heartbeat goroutine to stop
 	done           chan struct{} // Channel to signal when heartbeat goroutine has stopped
+	stopping       atomic.Bool
 }
 
 // NewWebSocketHandler creates a new WebSocket handler instance
@@ -138,6 +155,11 @@ func isLocalhost(host string) bool {
 func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 	upgrader := h.getUpgrader()
 	err := upgrader.Upgrade(ctx, func(ws *websocket.Conn) {
+		defer recoverWebSocketSession(ws)
+		if h.stopping.Load() {
+			_ = ws.Close()
+			return
+		}
 		// Read safety & liveness
 		ws.SetReadLimit(50 << 20) // 50 MiB
 		ws.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -152,8 +174,19 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 		client.roleID, client.hasRole = notificationRoleID(ctx)
 		client.localAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
 
-		// Register new client
+		// Enforce concurrent client cap before registering.
+		limit := maxWebSocketClients()
 		h.mu.Lock()
+		if h.stopping.Load() || len(h.clients) >= limit {
+			h.mu.Unlock()
+			_ = ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "too many websocket clients"),
+				time.Now().Add(time.Second),
+			)
+			_ = ws.Close()
+			return
+		}
 		h.clients[ws] = client
 		h.mu.Unlock()
 
@@ -404,6 +437,7 @@ func (h *WebSocketHandler) StartHeartbeat() {
 
 // Stop gracefully shuts down the WebSocket handler
 func (h *WebSocketHandler) Stop() {
+	h.stopping.Store(true)
 	close(h.stopChan) // Signal heartbeat goroutine to stop
 	<-h.done          // Wait for heartbeat goroutine to finish
 

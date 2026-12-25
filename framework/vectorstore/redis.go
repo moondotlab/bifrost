@@ -1501,12 +1501,73 @@ func (s *RedisStore) Add(ctx context.Context, namespace string, id string, embed
 		}
 	}
 
-	// Store as hash for efficient native vector search
+	// Store hash and optional TTL atomically in a single round-trip so a
+	// timeout between commands cannot leave an immortal cache entry behind.
+	if ttl, ok := extractExpiresAtTTL(metadata, time.Now()); ok {
+		pipe := s.client.TxPipeline()
+		pipe.HSet(ctx, key, fields)
+		pipe.Expire(ctx, key, ttl)
+		if _, err := pipe.Exec(ctx); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to store semantic cache entry with TTL %s: %v", key, err)
+			}
+			return fmt.Errorf("failed to store semantic cache entry: %w", err)
+		}
+		return nil
+	}
 	if err := s.client.HSet(ctx, key, fields).Err(); err != nil {
 		return fmt.Errorf("failed to store semantic cache entry: %w", err)
 	}
 
 	return nil
+}
+
+// extractExpiresAtTTL parses a Unix timestamp (seconds) from metadata["expires_at"]
+// and returns the remaining TTL relative to now. Already-expired timestamps clamp
+// to 1s so Redis reaps them promptly without treating 0 as persistent.
+func extractExpiresAtTTL(metadata map[string]interface{}, now time.Time) (time.Duration, bool) {
+	if metadata == nil {
+		return 0, false
+	}
+	raw, exists := metadata["expires_at"]
+	if !exists || raw == nil {
+		return 0, false
+	}
+	var expUnix int64
+	switch v := raw.(type) {
+	case int64:
+		expUnix = v
+	case int:
+		expUnix = int64(v)
+	case int32:
+		expUnix = int64(v)
+	case uint64:
+		expUnix = int64(v)
+	case float64:
+		expUnix = int64(v)
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		expUnix = parsed
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		expUnix = parsed
+	default:
+		return 0, false
+	}
+	if expUnix <= 0 {
+		return 0, false
+	}
+	ttl := time.Unix(expUnix, 0).Sub(now)
+	if ttl <= 0 {
+		return time.Second, true
+	}
+	return ttl, true
 }
 
 // Delete deletes a chunk from the Redis vector store.

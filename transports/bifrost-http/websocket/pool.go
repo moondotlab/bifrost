@@ -83,6 +83,7 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 			continue
 		}
 
+		conn.releasedFromPool.Store(false)
 		p.mu.Lock()
 		p.inFlight++
 		p.mu.Unlock()
@@ -114,12 +115,16 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 }
 
 // Return puts a connection back into the idle pool for reuse.
-// If the connection is expired or the pool is full, it is closed instead.
+// If the connection is closed, expired, or the pool is full, it is closed
+// and its in-flight capacity slot is still released exactly once.
 func (p *Pool) Return(conn *UpstreamConn) {
-	if conn == nil || conn.IsClosed() {
+	if conn == nil {
 		return
 	}
-	if p.isExpired(conn) {
+	if !conn.releasedFromPool.CompareAndSwap(false, true) {
+		return
+	}
+	if conn.IsClosed() || p.isExpired(conn) {
 		conn.Close()
 		p.mu.Lock()
 		p.inFlight--
@@ -154,12 +159,16 @@ func (p *Pool) Return(conn *UpstreamConn) {
 
 // Discard closes a connection without returning it to the pool.
 func (p *Pool) Discard(conn *UpstreamConn) {
-	if conn != nil {
-		conn.Close()
-		p.mu.Lock()
-		p.inFlight--
-		p.mu.Unlock()
+	if conn == nil {
+		return
 	}
+	if !conn.releasedFromPool.CompareAndSwap(false, true) {
+		return
+	}
+	conn.Close()
+	p.mu.Lock()
+	p.inFlight--
+	p.mu.Unlock()
 }
 
 // Close shuts down the pool and closes all idle connections.

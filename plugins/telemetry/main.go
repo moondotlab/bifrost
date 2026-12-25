@@ -6,6 +6,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -109,6 +110,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled           *bool               `json:"metrics_enabled,omitempty"`
 		OverheadBreakdownEnabled *bool               `json:"overhead_breakdown_enabled,omitempty"`
 		UserLabelsEnabled        *bool               `json:"user_labels_enabled,omitempty"`
+		LowCardinalityMode       *bool               `json:"low_cardinality_mode,omitempty"`
 		PushGateway              *pushGatewayStorage `json:"push_gateway,omitempty"`
 	}
 	storage := configStorage{
@@ -116,6 +118,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled:           c.MetricsEnabled,
 		OverheadBreakdownEnabled: c.OverheadBreakdownEnabled,
 		UserLabelsEnabled:        c.UserLabelsEnabled,
+		LowCardinalityMode:       c.LowCardinalityMode,
 	}
 	if c.PushGateway != nil {
 		pgw := &pushGatewayStorage{
@@ -227,6 +230,10 @@ type PrometheusPlugin struct {
 	defaultHTTPLabels    []string
 	defaultBifrostLabels []string
 	defaultMCPLabels     []string
+	allHTTPLabels        []string
+	allBifrostLabels     []string
+	allMCPLabels         []string
+	lowCardinalityMode   bool
 
 	// Push gateway fields
 	pushConfig *PushGatewayConfig
@@ -269,6 +276,11 @@ type Config struct {
 	// Adds user_id and user_name labels. Off by default: unbounded values
 	// multiply series, and Prometheus cannot drop a label afterwards.
 	UserLabelsEnabled *bool `json:"user_labels_enabled,omitempty"`
+	// Drops high-cardinality identity labels (virtual_key_*, selected_key_*, team_*,
+	// customer_*, business_unit_*, project_*, routing_rule_*, user_*, prompt_*) from
+	// all Prometheus metrics so memory stays bounded regardless of user count.
+	// Also enabled when BIFROST_TELEMETRY_LOW_CARDINALITY=true.
+	LowCardinalityMode *bool `json:"low_cardinality_mode,omitempty"`
 }
 
 // Keep in sync with plugins/otel/metrics.go's identical arrays so the Prometheus
@@ -386,6 +398,45 @@ const (
 	routingEmbeddingPhaseWarmup  = "warmup"
 )
 
+var highCardinalityIdentityLabels = map[string]struct{}{
+	"virtual_key_id":     {},
+	"virtual_key_name":   {},
+	"selected_key_id":    {},
+	"selected_key_name":  {},
+	"team_id":            {},
+	"team_name":          {},
+	"customer_id":        {},
+	"customer_name":      {},
+	"business_unit_id":   {},
+	"business_unit_name": {},
+	"project_id":         {},
+	"project_name":       {},
+	"routing_rule_id":    {},
+	"routing_rule_name":  {},
+	"user_id":            {},
+	"user_name":          {},
+	"prompt_id":          {},
+	"prompt_name":        {},
+	"prompt_version":     {},
+}
+
+func filterOutHighCardinalityLabels(labels []string) []string {
+	out := make([]string, 0, len(labels))
+	for _, l := range labels {
+		if _, drop := highCardinalityIdentityLabels[l]; !drop {
+			out = append(out, l)
+		}
+	}
+	return slices.Clip(out)
+}
+
+func isLowCardinalityEnabled(config *Config) bool {
+	if config != nil && config.LowCardinalityMode != nil {
+		return *config.LowCardinalityMode
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_TELEMETRY_LOW_CARDINALITY")), "true")
+}
+
 func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger schemas.Logger) (promPlugin *PrometheusPlugin, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -422,8 +473,12 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	}
 
 	defaultHTTPLabels := []string{"path", "method", "status"}
+	lowCardinalityMode := isLowCardinalityEnabled(config)
 	defaultBifrostLabels := append([]string(nil), defaultBifrostLabelNames...)
-	userLabelsEnabled := config.UserLabelsEnabled != nil && *config.UserLabelsEnabled
+	userLabelsEnabled := config.UserLabelsEnabled != nil && *config.UserLabelsEnabled && !lowCardinalityMode
+	if lowCardinalityMode {
+		defaultBifrostLabels = filterOutHighCardinalityLabels(defaultBifrostLabels)
+	}
 	if userLabelsEnabled {
 		defaultBifrostLabels = append(defaultBifrostLabels, userLabelNames...)
 		logger.Warn("telemetry plugin: user_labels_enabled multiplies metric series by end-user count; monitor Prometheus memory")
@@ -432,6 +487,12 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	var filteredCustomLabels []string
 	if len(config.CustomLabels) > 0 {
 		for _, label := range config.CustomLabels {
+			if lowCardinalityMode {
+				if _, drop := highCardinalityIdentityLabels[label]; drop {
+					logger.Info("custom label %s is blocked by low_cardinality_mode, it will be ignored", label)
+					continue
+				}
+			}
 			if !containsLabel(defaultBifrostLabels, label) && !containsLabel(defaultHTTPLabels, label) && !containsLabel(defaultMCPLabelNames, label) && !containsLabel(perMetricLabelNames, label) {
 				filteredCustomLabels = append(filteredCustomLabels, label)
 			} else {
@@ -737,6 +798,13 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	// Mirrors the OTel semconv metric mcp.client.operation.duration. _count gives
 	// tool-call volume and error_type the error rate, so no separate MCP counters.
 	defaultMCPLabels := append([]string(nil), defaultMCPLabelNames...)
+	a2aLabels := a2aMetricLabelNames
+	relayBaseLabels := relayMetricLabelNames
+	if lowCardinalityMode {
+		defaultMCPLabels = filterOutHighCardinalityLabels(defaultMCPLabels)
+		a2aLabels = filterOutHighCardinalityLabels(a2aMetricLabelNames)
+		relayBaseLabels = filterOutHighCardinalityLabels(relayMetricLabelNames)
+	}
 	bifrostMCPToolDuration := factory.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "bifrost_mcp_client_operation_duration_seconds",
@@ -750,18 +818,18 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		Name:    "bifrost_a2a_client_operation_duration_seconds",
 		Help:    "Duration of an A2A operation as observed by Bifrost.",
 		Buckets: mcpOperationDurationBuckets,
-	}, a2aMetricLabelNames)
+	}, a2aLabels)
 
 	// Relay calls are plain HTTP round trips; _count gives volume and error_type the error rate.
 	// They carry the custom labels (x-bf-dim-* dimensions) as the LLM metrics do, except one that
 	// would repeat a relay label.
 	var relayCustomLabels []string
 	for _, label := range filteredCustomLabels {
-		if !containsLabel(relayMetricLabelNames, label) {
+		if !containsLabel(relayBaseLabels, label) {
 			relayCustomLabels = append(relayCustomLabels, label)
 		}
 	}
-	relayLabels := append(append(make([]string, 0, len(relayMetricLabelNames)+len(relayCustomLabels)), relayMetricLabelNames...), relayCustomLabels...)
+	relayLabels := append(append(make([]string, 0, len(relayBaseLabels)+len(relayCustomLabels)), relayBaseLabels...), relayCustomLabels...)
 	// The relay latency metrics use the LLM latency buckets, as a passthrough call's metrics do, so a
 	// long stream (a speech or a report) is not folded into a 300s top bucket.
 	relayDuration := factory.NewHistogramVec(prometheus.HistogramOpts{
@@ -831,6 +899,10 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		defaultHTTPLabels:              defaultHTTPLabels,
 		defaultBifrostLabels:           defaultBifrostLabels,
 		defaultMCPLabels:               defaultMCPLabels,
+		allHTTPLabels:                  slices.Concat([]string{"path", "method", "status"}, filteredCustomLabels),
+		allBifrostLabels:               slices.Concat(defaultBifrostLabels, filteredCustomLabels),
+		allMCPLabels:                   slices.Concat(defaultMCPLabels, filteredCustomLabels),
+		lowCardinalityMode:             lowCardinalityMode,
 	}
 
 	// Default /metrics scraping to on when the config omits the field — preserves
@@ -1246,7 +1318,7 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	}
 	p.applyCustomLabels(ctx, labelValues)
 
-	promLabelValues := getPrometheusLabelValues(append(p.defaultMCPLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.allMCPLabels, labelValues)
 	p.MCPToolDuration.WithLabelValues(promLabelValues...).Observe(durationSeconds)
 
 	return resp, bifrostErr, nil
@@ -1425,7 +1497,7 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	p.applyCustomLabels(ctx, labelValues)
 
 	// Get label values in the correct order (cache_type will be handled separately for cache hits)
-	promLabelValues := getPrometheusLabelValues(append(p.defaultBifrostLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.allBifrostLabels, labelValues)
 
 	// Extract stream end indicator BEFORE the goroutine
 	streamEndIndicatorValue := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator)
@@ -1468,25 +1540,23 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		}
 	}
 
-	// Calculate cost and record metrics in a separate goroutine to avoid blocking the main thread
-	go func() {
-		// For streaming requests, handle per-token metrics for intermediate chunks
-		if bifrost.IsStreamRequestType(requestType) {
-			// For intermediate chunks, record per-token metrics and exit.
-			// The final chunk will fall through to record full request metrics.
-			if !hasFinalChunkIndicator || !isFinalChunk {
-				// Record metrics for the first token
-				if result != nil {
-					extraFields := result.GetExtraFields()
-					if extraFields.ChunkIndex == 0 {
-						p.StreamFirstTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
-					} else {
-						p.StreamInterTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
-					}
-				}
-				return // Exit goroutine for intermediate chunks
+	// Record intermediate streaming chunk latencies synchronously on the hook
+	// goroutine instead of spawning a goroutine per token (which creates hundreds
+	// of thousands of goroutines/sec under concurrent streaming load).
+	if bifrost.IsStreamRequestType(requestType) && (!hasFinalChunkIndicator || !isFinalChunk) {
+		if result != nil {
+			extraFields := result.GetExtraFields()
+			if extraFields.ChunkIndex == 0 {
+				p.StreamFirstTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
+			} else {
+				p.StreamInterTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
 			}
 		}
+		return result, bifrostErr, nil
+	}
+
+	// Calculate cost and record metrics in a separate goroutine to avoid blocking the main thread
+	go func() {
 
 		// A failed/cancelled request has no result but may carry usage the provider already billed.
 		var billedUsage *schemas.BifrostLLMUsage
@@ -1750,7 +1820,7 @@ func (p *PrometheusPlugin) HTTPMiddleware(handler fasthttp.RequestHandler) fasth
 		promKeyValues["status"] = status
 
 		// Get label values in the correct order
-		promLabelValues := getPrometheusLabelValues(append([]string{"path", "method", "status"}, p.customLabels...), promKeyValues)
+		promLabelValues := getPrometheusLabelValues(p.allHTTPLabels, promKeyValues)
 
 		// Record all metrics with prometheus labels
 		p.HTTPRequestsTotal.WithLabelValues(promLabelValues...).Inc()
@@ -1790,8 +1860,10 @@ func (p *PrometheusPlugin) EnablePushGateway(config *PushGatewayConfig) error {
 		}
 	}
 
-	// Create the pusher with the registry
+	// Create the pusher with the registry and a bounded HTTP client timeout so
+	// a stalled PushGateway cannot hang pushLoop or graceful shutdown forever.
 	pusher := push.New(config.PushGatewayURL.GetValue(), config.JobName).
+		Client(&http.Client{Timeout: 10 * time.Second}).
 		Gatherer(p.registry).
 		Grouping("instance", config.InstanceID)
 

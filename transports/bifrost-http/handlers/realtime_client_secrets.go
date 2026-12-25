@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/modelcatalogresolver"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
@@ -384,6 +385,21 @@ func rewriteGASessionTranscriptionModel(session map[string]json.RawMessage, norm
 }
 
 const realtimeEphemeralKeyMappingPrefix = "realtime:ephemeral-key:"
+
+// RegisterKVDecoders registers decoders for handler-owned KVStore key prefixes
+// so values round-trip as typed structs across Redis-backed instances.
+func RegisterKVDecoders(store *kvstore.Store) {
+	if store == nil {
+		return
+	}
+	store.RegisterDecoder(realtimeEphemeralKeyMappingPrefix, func(data []byte) (any, error) {
+		mapping, ok := parseRealtimeEphemeralKeyMappingValue(data)
+		if !ok {
+			return nil, fmt.Errorf("invalid realtime ephemeral key mapping")
+		}
+		return mapping, nil
+	})
+}
 
 type realtimeEphemeralKeyMapping struct {
 	KeyID         string `json:"key_id,omitempty"`

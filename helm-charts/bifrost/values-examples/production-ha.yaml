@@ -21,6 +21,9 @@ ingress:
     cert-manager.io/cluster-issuer: "letsencrypt-prod"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
   hosts:
     - host: bifrost.yourdomain.com
       paths:
@@ -95,6 +98,7 @@ bifrost:
   
   client:
     initialPoolSize: 1000
+    dropExcessRequests: true
     allowedOrigins:
       - "https://yourdomain.com"
       - "https://app.yourdomain.com"

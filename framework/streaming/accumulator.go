@@ -3,11 +3,21 @@ package streaming
 
 import (
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+)
+
+const (
+	defaultAccumulatorTTLMinutes = 10
+	defaultMaxBytesPerStream     = int64(16 * 1024 * 1024) // 16 MiB
+	defaultMaxActiveStreams      = int64(50000)
 )
 
 // getAccumulatorID extracts the ID for accumulator lookup from context.
@@ -33,11 +43,14 @@ type Accumulator struct {
 
 	pricingManager *modelcatalog.ModelCatalog
 
-	stopCleanup   chan struct{}
-	cleanupWg     sync.WaitGroup
-	cleanupOnce   sync.Once
-	ttl           time.Duration
-	cleanupTicker *time.Ticker
+	stopCleanup       chan struct{}
+	cleanupWg         sync.WaitGroup
+	cleanupOnce       sync.Once
+	ttl               time.Duration
+	cleanupTicker     *time.Ticker
+	maxActiveStreams  int64
+	activeStreams     atomic.Int64
+	maxBytesPerStream int64
 }
 
 // getChatStreamChunk gets a chat stream chunk from the pool
@@ -48,13 +61,16 @@ func (a *Accumulator) getChatStreamChunk() *ChatStreamChunk {
 // putChatStreamChunk returns a chat stream chunk to the pool
 func (a *Accumulator) putChatStreamChunk(chunk *ChatStreamChunk) {
 	chunk.Timestamp = time.Time{}
+	chunk.ChunkIndex = 0
 	chunk.Delta = nil
 	chunk.Cost = nil
 	chunk.SemanticCacheDebug = nil
+	chunk.GuardrailDebug = nil
 	chunk.ErrorDetails = nil
 	chunk.FinishReason = nil
 	chunk.TokenUsage = nil
 	chunk.ServiceTier = nil
+	chunk.LogProbs = nil
 	chunk.RawResponse = nil
 	chunk.RawResponseFormat = ""
 	a.chatStreamChunkPool.Put(chunk)
@@ -86,6 +102,7 @@ func (a *Accumulator) getTranscriptionStreamChunk() *TranscriptionStreamChunk {
 // putTranscriptionStreamChunk returns a transcription stream chunk to the pool
 func (a *Accumulator) putTranscriptionStreamChunk(chunk *TranscriptionStreamChunk) {
 	chunk.Timestamp = time.Time{}
+	chunk.ChunkIndex = 0
 	chunk.Delta = nil
 	chunk.Cost = nil
 	chunk.SemanticCacheDebug = nil
@@ -104,9 +121,11 @@ func (a *Accumulator) getResponsesStreamChunk() *ResponsesStreamChunk {
 // putResponsesStreamChunk returns a responses stream chunk to the pool
 func (a *Accumulator) putResponsesStreamChunk(chunk *ResponsesStreamChunk) {
 	chunk.Timestamp = time.Time{}
+	chunk.ChunkIndex = 0
 	chunk.StreamResponse = nil
 	chunk.Cost = nil
 	chunk.SemanticCacheDebug = nil
+	chunk.GuardrailDebug = nil
 	chunk.ErrorDetails = nil
 	chunk.FinishReason = nil
 	chunk.TokenUsage = nil
@@ -167,7 +186,10 @@ func (a *Accumulator) createStreamAccumulator(requestID string) *StreamAccumulat
 		parent:                     a,
 	}
 	sc.gateCond = sync.NewCond(&sc.mu)
-	a.streamAccumulators.Store(requestID, sc)
+	a.evictStreamIfFull(requestID)
+	if _, loaded := a.streamAccumulators.Swap(requestID, sc); !loaded {
+		a.activeStreams.Add(1)
+	}
 	return sc
 }
 
@@ -208,9 +230,207 @@ func (a *Accumulator) getOrCreateStreamAccumulator(requestID string) *StreamAccu
 	}
 	newAcc.gateCond = sync.NewCond(&newAcc.mu)
 
+	// Enforce maxActiveStreams before inserting a new entry so floods cannot grow
+	// the sync.Map without bound.
+	a.evictStreamIfFull(requestID)
 	// LoadOrStore atomically: if key exists, return existing; else store new
-	actual, _ := a.streamAccumulators.LoadOrStore(requestID, newAcc)
+	actual, loaded := a.streamAccumulators.LoadOrStore(requestID, newAcc)
+	if !loaded {
+		a.activeStreams.Add(1)
+	}
 	return actual.(*StreamAccumulator)
+}
+
+// evictStreamIfFull frees a slot when activeStreams reaches maxActiveStreams,
+// preferring expired entries before evicting an arbitrary entry.
+func (a *Accumulator) evictStreamIfFull(incomingID string) {
+	if a.maxActiveStreams <= 0 || a.activeStreams.Load() < a.maxActiveStreams {
+		return
+	}
+	cutoff := time.Now().Add(-a.ttl)
+	var fallbackID string
+	evicted := false
+	a.streamAccumulators.Range(func(key, value any) bool {
+		id, ok := key.(string)
+		if !ok || id == incomingID {
+			return true
+		}
+		if fallbackID == "" {
+			fallbackID = id
+		}
+		acc := value.(*StreamAccumulator)
+		acc.mu.Lock()
+		if acc.Timestamp.Before(cutoff) {
+			a.cleanupStreamAccumulator(id, true)
+			evicted = true
+		}
+		acc.mu.Unlock()
+		return !evicted
+	})
+	if !evicted && fallbackID != "" {
+		a.ForceCleanupStreamAccumulator(fallbackID)
+	}
+}
+
+// ActiveStreams returns the current number of live stream accumulator entries.
+func (a *Accumulator) ActiveStreams() int64 {
+	return a.activeStreams.Load()
+}
+
+// recordChunkBytes tracks approximate payload bytes on acc and returns true if
+// the per-stream cap has been reached (caller should strip bulky payload fields
+// while keeping terminal billing/usage metadata). Caller must hold acc.mu.
+func (a *Accumulator) recordChunkBytes(acc *StreamAccumulator, n int64) bool {
+	if a.maxBytesPerStream <= 0 {
+		return false
+	}
+	if acc.contentTruncated {
+		return true
+	}
+	if acc.approxBytes+n > a.maxBytesPerStream {
+		acc.contentTruncated = true
+		return true
+	}
+	acc.approxBytes += n
+	return false
+}
+
+func estimateChatChunkBytes(chunk *ChatStreamChunk) int64 {
+	if chunk == nil {
+		return 0
+	}
+	var n int64 = 64
+	if chunk.RawResponse != nil {
+		n += int64(len(*chunk.RawResponse))
+	}
+	if chunk.Delta != nil {
+		if chunk.Delta.Content != nil {
+			n += int64(len(*chunk.Delta.Content))
+		}
+		if chunk.Delta.Reasoning != nil {
+			n += int64(len(*chunk.Delta.Reasoning))
+		}
+		if chunk.Delta.Refusal != nil {
+			n += int64(len(*chunk.Delta.Refusal))
+		}
+		if chunk.Delta.Audio != nil {
+			n += int64(len(chunk.Delta.Audio.Data))
+		}
+		for _, img := range chunk.Delta.Images {
+			n += int64(len(img.ImageURL.URL))
+		}
+		for _, tc := range chunk.Delta.ToolCalls {
+			n += int64(len(tc.Function.Arguments))
+			if tc.ID != nil {
+				n += int64(len(*tc.ID))
+			}
+			if tc.Function.Name != nil {
+				n += int64(len(*tc.Function.Name))
+			}
+			if tc.Custom != nil {
+				n += int64(len(tc.Custom.Input))
+			}
+		}
+		for _, rd := range chunk.Delta.ReasoningDetails {
+			if rd.Text != nil {
+				n += int64(len(*rd.Text))
+			}
+			if rd.Signature != nil {
+				n += int64(len(*rd.Signature))
+			}
+			if rd.Data != nil {
+				n += int64(len(*rd.Data))
+			}
+		}
+	}
+	return n
+}
+
+func estimateResponsesChunkBytes(chunk *ResponsesStreamChunk) int64 {
+	if chunk == nil {
+		return 0
+	}
+	var n int64 = 64
+	if chunk.RawResponse != nil {
+		n += int64(len(*chunk.RawResponse))
+	}
+	if sr := chunk.StreamResponse; sr != nil {
+		if sr.Delta != nil {
+			n += int64(len(*sr.Delta))
+		}
+		if sr.Text != nil {
+			n += int64(len(*sr.Text))
+		}
+		if sr.Arguments != nil {
+			n += int64(len(*sr.Arguments))
+		}
+		if sr.Refusal != nil {
+			n += int64(len(*sr.Refusal))
+		}
+		if sr.PartialImageB64 != nil {
+			n += int64(len(*sr.PartialImageB64))
+		}
+		if sr.Signature != nil {
+			n += int64(len(*sr.Signature))
+		}
+		if sr.Diff != nil {
+			n += int64(len(*sr.Diff))
+		}
+		if sr.ShellOutputDelta != nil {
+			if sr.ShellOutputDelta.Stdout != nil {
+				n += int64(len(*sr.ShellOutputDelta.Stdout))
+			}
+			if sr.ShellOutputDelta.Stderr != nil {
+				n += int64(len(*sr.ShellOutputDelta.Stderr))
+			}
+		}
+	}
+	return n
+}
+
+func estimateImageChunkBytes(chunk *ImageStreamChunk) int64 {
+	if chunk == nil {
+		return 0
+	}
+	var n int64 = 64
+	if chunk.RawResponse != nil {
+		n += int64(len(*chunk.RawResponse))
+	}
+	if chunk.Delta != nil {
+		n += int64(len(chunk.Delta.B64JSON)) + int64(len(chunk.Delta.URL)) + int64(len(chunk.Delta.RevisedPrompt))
+	}
+	return n
+}
+
+func estimateAudioChunkBytes(chunk *AudioStreamChunk) int64 {
+	if chunk == nil {
+		return 0
+	}
+	var n int64 = 64
+	if chunk.RawResponse != nil {
+		n += int64(len(*chunk.RawResponse))
+	}
+	if chunk.Delta != nil {
+		n += int64(len(chunk.Delta.Audio))
+	}
+	return n
+}
+
+func estimateTranscriptionChunkBytes(chunk *TranscriptionStreamChunk) int64 {
+	if chunk == nil {
+		return 0
+	}
+	var n int64 = 64
+	if chunk.RawResponse != nil {
+		n += int64(len(*chunk.RawResponse))
+	}
+	if chunk.Delta != nil {
+		n += int64(len(chunk.Delta.Text))
+		if chunk.Delta.Delta != nil {
+			n += int64(len(*chunk.Delta.Delta))
+		}
+	}
+	return n
 }
 
 // addChatStreamChunk adds a chat or text-completion chunk to the stream accumulator.
@@ -238,7 +458,21 @@ func (a *Accumulator) addChatStreamChunk(requestID string, streamType StreamType
 		accumulator.FirstChunkTimestamp = chunk.Timestamp
 	}
 	// De-dup check - only add if not seen (handles out-of-order arrival and multiple plugins)
+	hasMeta := isFinalChunk || chunk.TokenUsage != nil || chunk.FinishReason != nil || chunk.Cost != nil || chunk.ErrorDetails != nil || chunk.SemanticCacheDebug != nil || chunk.ServiceTier != nil || chunk.GuardrailDebug != nil || chunk.LogProbs != nil
+	if accumulator.contentTruncated && !hasMeta {
+		a.putChatStreamChunk(chunk)
+		return nil
+	}
 	if _, seen := accumulator.ChatChunksSeen[chunk.ChunkIndex]; !seen {
+		if a.recordChunkBytes(accumulator, estimateChatChunkBytes(chunk)) {
+			// Drop bulky payload fields while keeping usage/cost/finish metadata.
+			chunk.Delta = nil
+			chunk.RawResponse = nil
+			if !hasMeta {
+				a.putChatStreamChunk(chunk)
+				return nil
+			}
+		}
 		accumulator.ChatChunksSeen[chunk.ChunkIndex] = struct{}{}
 		accumulator.ChatStreamChunks = append(accumulator.ChatStreamChunks, chunk)
 		// Track max index for metadata extraction
@@ -268,7 +502,20 @@ func (a *Accumulator) addTranscriptionStreamChunk(requestID string, chunk *Trans
 	if accumulator.FirstChunkTimestamp.IsZero() {
 		accumulator.FirstChunkTimestamp = chunk.Timestamp
 	}
+	hasMeta := isFinalChunk || chunk.TokenUsage != nil || chunk.FinishReason != nil || chunk.Cost != nil || chunk.ErrorDetails != nil || chunk.SemanticCacheDebug != nil
+	if accumulator.contentTruncated && !hasMeta {
+		a.putTranscriptionStreamChunk(chunk)
+		return nil
+	}
 	if _, seen := accumulator.TranscriptionChunksSeen[chunk.ChunkIndex]; !seen {
+		if a.recordChunkBytes(accumulator, estimateTranscriptionChunkBytes(chunk)) {
+			chunk.Delta = nil
+			chunk.RawResponse = nil
+			if !hasMeta {
+				a.putTranscriptionStreamChunk(chunk)
+				return nil
+			}
+		}
 		accumulator.TranscriptionChunksSeen[chunk.ChunkIndex] = struct{}{}
 		accumulator.TranscriptionStreamChunks = append(accumulator.TranscriptionStreamChunks, chunk)
 		// Track max index for metadata extraction
@@ -298,7 +545,20 @@ func (a *Accumulator) addAudioStreamChunk(requestID string, chunk *AudioStreamCh
 	if accumulator.FirstChunkTimestamp.IsZero() {
 		accumulator.FirstChunkTimestamp = chunk.Timestamp
 	}
+	hasMeta := isFinalChunk || chunk.TokenUsage != nil || chunk.FinishReason != nil || chunk.Cost != nil || chunk.ErrorDetails != nil || chunk.SemanticCacheDebug != nil
+	if accumulator.contentTruncated && !hasMeta {
+		a.putAudioStreamChunk(chunk)
+		return nil
+	}
 	if _, seen := accumulator.AudioChunksSeen[chunk.ChunkIndex]; !seen {
+		if a.recordChunkBytes(accumulator, estimateAudioChunkBytes(chunk)) {
+			chunk.Delta = nil
+			chunk.RawResponse = nil
+			if !hasMeta {
+				a.putAudioStreamChunk(chunk)
+				return nil
+			}
+		}
 		accumulator.AudioChunksSeen[chunk.ChunkIndex] = struct{}{}
 		accumulator.AudioStreamChunks = append(accumulator.AudioStreamChunks, chunk)
 		// Track max index for metadata extraction
@@ -350,7 +610,29 @@ func (a *Accumulator) addResponsesStreamChunk(requestID string, chunk *Responses
 	if isFinalChunk && chunk.StreamResponse != nil {
 		chunk.ChunkIndex = accumulator.reserveTerminalChunkIndex(&accumulator.TerminalResponseChunkIndex, chunk.ChunkIndex)
 	}
+	hasMeta := isFinalChunk || chunk.TokenUsage != nil || chunk.FinishReason != nil || chunk.Cost != nil || chunk.ErrorDetails != nil || chunk.SemanticCacheDebug != nil || chunk.ServiceTier != nil || chunk.GuardrailDebug != nil
+	if accumulator.contentTruncated && !hasMeta {
+		a.putResponsesStreamChunk(chunk)
+		return nil
+	}
 	if _, seen := accumulator.ResponsesChunksSeen[chunk.ChunkIndex]; !seen {
+		if a.recordChunkBytes(accumulator, estimateResponsesChunkBytes(chunk)) {
+			chunk.RawResponse = nil
+			if !isFinalChunk && chunk.StreamResponse != nil {
+				chunk.StreamResponse.Delta = nil
+				chunk.StreamResponse.Text = nil
+				chunk.StreamResponse.Arguments = nil
+				chunk.StreamResponse.Refusal = nil
+				chunk.StreamResponse.PartialImageB64 = nil
+				chunk.StreamResponse.Signature = nil
+				chunk.StreamResponse.Diff = nil
+				chunk.StreamResponse.ShellOutputDelta = nil
+			}
+			if !hasMeta {
+				a.putResponsesStreamChunk(chunk)
+				return nil
+			}
+		}
 		accumulator.ResponsesChunksSeen[chunk.ChunkIndex] = struct{}{}
 		accumulator.ResponsesStreamChunks = append(accumulator.ResponsesStreamChunks, chunk)
 		// Track max index for metadata extraction
@@ -386,8 +668,28 @@ func (a *Accumulator) addImageStreamChunk(requestID string, chunk *ImageStreamCh
 	}
 
 	// De-dup check - only add if not seen (handles out-of-order arrival and multiple plugins)
+	hasMeta := isFinalChunk || chunk.TokenUsage != nil || chunk.FinishReason != nil || chunk.Cost != nil || chunk.ErrorDetails != nil || chunk.SemanticCacheDebug != nil
+	if acc.contentTruncated && !hasMeta {
+		a.putImageStreamChunk(chunk)
+		return nil
+	}
 	chunkKey := imageChunkKey(chunk.ImageIndex, chunk.ChunkIndex)
 	if _, seen := acc.ImageChunksSeen[chunkKey]; !seen {
+		if a.recordChunkBytes(acc, estimateImageChunkBytes(chunk)) {
+			chunk.RawResponse = nil
+			if isFinalChunk && chunk.Delta != nil {
+				// Strip bulky base64/URL payloads while preserving Usage and ExtraFields.Latency.
+				chunk.Delta.B64JSON = ""
+				chunk.Delta.URL = ""
+				chunk.Delta.RevisedPrompt = ""
+			} else {
+				chunk.Delta = nil
+			}
+			if !hasMeta {
+				a.putImageStreamChunk(chunk)
+				return nil
+			}
+		}
 		acc.ImageChunksSeen[chunkKey] = struct{}{}
 		acc.ImageStreamChunks = append(acc.ImageStreamChunks, chunk)
 	}
@@ -461,7 +763,9 @@ func (a *Accumulator) cleanupStreamAccumulator(requestID string, forceEndGate bo
 	for _, chunk := range acc.ImageStreamChunks {
 		a.putImageStreamChunk(chunk)
 	}
-	a.streamAccumulators.Delete(requestID)
+	if _, deleted := a.streamAccumulators.LoadAndDelete(requestID); deleted {
+		a.activeStreams.Add(-1)
+	}
 }
 
 // ProcessStreamingResponse processes a streaming response
@@ -614,6 +918,8 @@ func (a *Accumulator) ResetStreamAccumulator(requestID string) {
 	accumulator.FirstChunkTimestamp = time.Time{}
 	accumulator.FinalTimestamp = time.Time{}
 	accumulator.IsComplete = false
+	accumulator.approxBytes = 0
+	accumulator.contentTruncated = false
 }
 
 // ForceCleanupStreamAccumulator reaps a stream accumulator regardless of its
@@ -699,12 +1005,14 @@ func NewAccumulator(pricingManager *modelcatalog.ModelCatalog, logger schemas.Lo
 				return &ImageStreamChunk{}
 			},
 		},
-		pricingManager: pricingManager,
-		logger:         logger,
-		ttl:            30 * time.Minute,
-		cleanupTicker:  time.NewTicker(1 * time.Minute),
-		cleanupWg:      sync.WaitGroup{},
-		stopCleanup:    make(chan struct{}),
+		pricingManager:    pricingManager,
+		logger:            logger,
+		ttl:               envMinutesDuration("BIFROST_STREAM_ACCUMULATOR_TTL_MINUTES", defaultAccumulatorTTLMinutes*time.Minute),
+		maxActiveStreams:  envPositiveInt64("BIFROST_STREAM_ACCUMULATOR_MAX_STREAMS", defaultMaxActiveStreams),
+		maxBytesPerStream: envPositiveInt64("BIFROST_STREAM_ACCUMULATOR_MAX_BYTES_PER_STREAM", defaultMaxBytesPerStream),
+		cleanupTicker:     time.NewTicker(1 * time.Minute),
+		cleanupWg:         sync.WaitGroup{},
+		stopCleanup:       make(chan struct{}),
 	}
 	a.cleanupWg.Add(1)
 	// Prewarm the pools for better performance at startup
@@ -717,4 +1025,22 @@ func NewAccumulator(pricingManager *modelcatalog.ModelCatalog, logger schemas.Lo
 	}
 	go a.startAccumulatorMapCleanup()
 	return a
+}
+
+func envMinutesDuration(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins > 0 {
+			return time.Duration(mins) * time.Minute
+		}
+	}
+	return fallback
+}
+
+func envPositiveInt64(key string, fallback int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return fallback
 }
