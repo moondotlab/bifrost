@@ -374,11 +374,11 @@
     },
     "podDisruptionBudget": {
       "type": "object",
-      "description": "PodDisruptionBudget for the Bifrost pods. Off by default; when enabled it is rendered only when bifrost.cluster.enabled is true.",
+      "description": "PodDisruptionBudget for the Bifrost pods. Off by default; set enabled: true for multi-replica deployments.",
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Create the PodDisruptionBudget (default false). Takes effect only when cluster mode is enabled."
+          "description": "Create the PodDisruptionBudget (default false)."
         },
         "minAvailable": {
           "description": "Minimum pods that must stay available during a voluntary disruption, as an integer or a percentage string such as \"50%\". Ignored when maxUnavailable is set.",

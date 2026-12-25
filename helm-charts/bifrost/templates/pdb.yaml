@@ -1,4 +1,4 @@
-{{- if and .Values.bifrost.cluster.enabled .Values.podDisruptionBudget.enabled }}
+{{- if .Values.podDisruptionBudget.enabled }}
 {{- /* maxUnavailable takes precedence over minAvailable: a PDB accepts only one of the two, and
        minAvailable has a default, so setting maxUnavailable is how a user switches to it. */}}
 {{- $maxUnavailable := .Values.podDisruptionBudget.maxUnavailable }}

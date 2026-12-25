@@ -198,7 +198,7 @@ resources:
 # minutes. Set to null to disable.
 startupProbe:
   httpGet:
-    path: /health
+    path: /readyz
     port: http
   periodSeconds: 30
   timeoutSeconds: 5
@@ -206,7 +206,7 @@ startupProbe:
 
 livenessProbe:
   httpGet:
-    path: /health
+    path: /livez
     port: http
   initialDelaySeconds: 30
   periodSeconds: 30
@@ -215,7 +215,7 @@ livenessProbe:
 
 readinessProbe:
   httpGet:
-    path: /health
+    path: /readyz
     port: http
   initialDelaySeconds: 10
   periodSeconds: 10
@@ -243,8 +243,8 @@ autoscaling:
     scaleUp:
       stabilizationWindowSeconds: 30
 
-# PodDisruptionBudget for the Bifrost pods. Off by default; when enabled it is rendered only
-# when bifrost.cluster.enabled is true.
+# PodDisruptionBudget for the Bifrost pods. Off by default; set enabled: true for
+# multi-replica deployments (OSS or clustered).
 # minAvailable: 1 keeps at least one replica running through a voluntary disruption
 # (node drain, cluster upgrade). Other settings give less: minAvailable: 0 or maxUnavailable: "100%"
 # allow every replica to be evicted, and Kubernetes rounds percentages up. It does not apply to

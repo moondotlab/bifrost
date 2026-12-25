@@ -175,6 +175,9 @@ type Plugin struct {
 	cleanupWg sync.WaitGroup
 	// stopCh is closed by Cleanup to signal the background reaper loops to exit.
 	stopCh chan struct{}
+	// writeSem bounds concurrent background cache-write goroutines so a slow
+	// vector store cannot cause unbounded goroutine/memory growth.
+	writeSem chan struct{}
 	// cleanupOnce guards Cleanup so close(stopCh) doesn't panic if the harness
 	// invokes Cleanup more than once (e.g. plugin registered against multiple
 	// interface caches).
@@ -191,6 +194,7 @@ const (
 	DefaultCacheTTL                     time.Duration = 5 * time.Minute
 	DefaultCacheThreshold               float64       = 0.8
 	DefaultConversationHistoryThreshold int           = 3
+	DefaultMaxConcurrentWrites          int           = 256
 )
 
 // SelectFields enumerates the properties projected back from the vector store
@@ -306,10 +310,11 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, store vect
 	}
 
 	plugin := &Plugin{
-		store:  store,
-		config: config,
-		logger: logger,
-		stopCh: make(chan struct{}),
+		store:    store,
+		config:   config,
+		logger:   logger,
+		stopCh:   make(chan struct{}),
+		writeSem: make(chan struct{}, DefaultMaxConcurrentWrites),
 	}
 
 	if config.Provider == "" && config.Dimension == 1 {
@@ -660,9 +665,12 @@ func (plugin *Plugin) placeholderVector() []float32 {
 // unmodified — caching never alters the request flow.
 func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	if bifrostErr != nil {
-		// We rely on errors always arriving as the final chunk for streams, so
-		// we abort caching here without further bookkeeping. Any partial
-		// accumulator from a prior chunk gets reaped by the periodic cleanup.
+		// Clear any PreLLMHook cache state and partial stream accumulator immediately
+		// so upstream error storms do not pin payloads/embeddings for up to 60m.
+		if requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); ok && requestID != "" {
+			plugin.clearCacheState(requestID)
+			plugin.cleanupStreamAccumulator(requestID)
+		}
 		return res, bifrostErr, nil
 	}
 
@@ -851,11 +859,13 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		if !shouldFlush {
 			return res, nil, nil
 		}
-		plugin.cacheWriter(storageID, func(cacheCtx context.Context) {
+		if !plugin.cacheWriter(storageID, func(cacheCtx context.Context) {
 			if err := plugin.processAccumulatedStream(cacheCtx, requestID); err != nil {
 				plugin.logger.Warn("Failed to cache streaming response (namespace=%s, id=%s): %v. The cache_id stamped on the response will not resolve on subsequent lookups.", plugin.config.VectorStoreNamespace, storageID, err)
 			}
-		})
+		}) {
+			plugin.cleanupStreamAccumulator(requestID)
+		}
 		return res, nil, nil
 	}
 
@@ -876,19 +886,35 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 // broken cache backend is that the cache_id stamped on it will not resolve
 // on subsequent lookups. A crashed process for a failed cache write is never
 // acceptable (issue #7450).
-func (plugin *Plugin) cacheWriter(storageID string, write func(ctx context.Context)) {
+func (plugin *Plugin) cacheWriter(storageID string, write func(ctx context.Context)) bool {
+	if plugin.writeSem != nil {
+		select {
+		case plugin.writeSem <- struct{}{}:
+		default:
+			if plugin.logger != nil {
+				plugin.logger.Warn("Semantic cache write queue full (limit=%d), dropping write (namespace=%s, id=%s)", cap(plugin.writeSem), plugin.config.VectorStoreNamespace, storageID)
+			}
+			return false
+		}
+	}
 	plugin.writersWg.Add(1)
 	go func() {
 		defer plugin.writersWg.Done()
+		if plugin.writeSem != nil {
+			defer func() { <-plugin.writeSem }()
+		}
 		defer func() {
 			if r := recover(); r != nil {
-				plugin.logger.Error("Semantic cache write panicked (namespace=%s, id=%s): %v. The cache_id stamped on the response will not resolve on subsequent lookups.\n%s", plugin.config.VectorStoreNamespace, storageID, r, debug.Stack())
+				if plugin.logger != nil {
+					plugin.logger.Error("Semantic cache write panicked (namespace=%s, id=%s): %v. The cache_id stamped on the response will not resolve on subsequent lookups.\n%s", plugin.config.VectorStoreNamespace, storageID, r, debug.Stack())
+				}
 			}
 		}()
 		cacheCtx, cancel := context.WithTimeout(context.Background(), CacheSetTimeout)
 		defer cancel()
 		write(cacheCtx)
 	}()
+	return true
 }
 
 // shouldSkipCacheWrite returns true if the upstream response should NOT be

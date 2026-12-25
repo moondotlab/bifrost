@@ -19,17 +19,24 @@ var (
 
 const (
 	defaultCleanupInterval = 30 * time.Second
+	defaultMaxEntries      = 100000
+	evictSampleLimit       = 64
 	noExpirationUnixNanos  = int64(0)
 )
 
-// Config controls in-memory KV store behavior.
+// Config controls KV store behavior.
 type Config struct {
-	// CleanupInterval controls how often expired entries are removed.
+	// CleanupInterval controls how often expired entries are removed in memory mode.
 	// If <= 0, defaults to 30s.
 	CleanupInterval time.Duration
 	// DefaultTTL applies when Set is used.
 	// A zero value means entries do not expire by default.
 	DefaultTTL time.Duration
+	// MaxEntries bounds the number of entries retained in memory mode.
+	// If <= 0, defaults to 100,000.
+	MaxEntries int
+	// Redis enables a shared Redis / Redis Cluster backend when non-nil with at least one address.
+	Redis *RedisConfig
 }
 
 type entry struct {
@@ -38,13 +45,16 @@ type entry struct {
 	expiresAt int64 // unix nanos, 0 means no expiration
 }
 
-// Store is an in-memory KV store with optional TTL support.
+// Store is a KV store with optional TTL support, backed either by an in-memory
+// bounded map or by Redis / Redis Cluster when Config.Redis is configured.
 type Store struct {
 	mu   sync.RWMutex
 	data map[string]entry
 
 	defaultTTL      time.Duration
 	cleanupInterval time.Duration
+	maxEntries      int
+	redis           *redisBackend
 
 	closed    atomic.Bool
 	stopCh    chan struct{}
@@ -83,7 +93,7 @@ func (s *Store) RegisterDecoder(keyPrefix string, decoder TypeDecoder) {
 	s.decoderMu.Unlock()
 }
 
-// New creates a new in-memory KV store.
+// New creates a new KV store (in-memory or Redis-backed when cfg.Redis is set).
 func New(cfg Config) (*Store, error) {
 	if cfg.DefaultTTL < 0 {
 		return nil, ErrInvalidTTL
@@ -94,12 +104,27 @@ func New(cfg Config) (*Store, error) {
 		cleanupInterval = defaultCleanupInterval
 	}
 
+	maxEntries := cfg.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxEntries
+	}
+
 	s := &Store{
 		data:            make(map[string]entry),
 		defaultTTL:      cfg.DefaultTTL,
 		cleanupInterval: cleanupInterval,
+		maxEntries:      maxEntries,
 		stopCh:          make(chan struct{}),
 		decoders:        make(map[string]TypeDecoder),
+	}
+
+	if cfg.Redis != nil && len(cfg.Redis.Addrs) > 0 {
+		rb, err := newRedisBackend(*cfg.Redis)
+		if err != nil {
+			return nil, err
+		}
+		s.redis = rb
+		return s, nil
 	}
 
 	s.cleanupWg.Add(1)
@@ -120,6 +145,14 @@ func (s *Store) SetWithTTL(key string, value any, ttl time.Duration) error {
 		return err
 	}
 
+	if s.redis != nil {
+		valueJSON, err := marshalValue(value)
+		if err != nil {
+			return err
+		}
+		return s.redis.set(key, valueJSON, ttl)
+	}
+
 	now := time.Now().UnixNano()
 	var expiresAt int64
 	if ttl > 0 {
@@ -137,6 +170,9 @@ func (s *Store) SetWithTTL(key string, value any, ttl time.Duration) error {
 	}
 
 	s.mu.Lock()
+	if _, exists := s.data[key]; !exists {
+		s.evictIfFullLocked(now)
+	}
 	s.data[key] = entry{
 		value:     value,
 		writtenAt: now,
@@ -159,6 +195,14 @@ func (s *Store) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, er
 		return false, err
 	}
 
+	if s.redis != nil {
+		valueJSON, err := marshalValue(value)
+		if err != nil {
+			return false, err
+		}
+		return s.redis.setNX(key, valueJSON, ttl)
+	}
+
 	now := time.Now().UnixNano()
 	var expiresAt int64
 	if ttl > 0 {
@@ -176,7 +220,7 @@ func (s *Store) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, er
 	}
 
 	s.mu.Lock()
-	
+
 	// Check if key exists and is not expired
 	if existing, ok := s.data[key]; ok {
 		if !isExpired(existing, now) {
@@ -184,8 +228,10 @@ func (s *Store) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, er
 			return false, nil // Key already exists
 		}
 		// Key exists but is expired, allow overwrite
+	} else {
+		s.evictIfFullLocked(now)
 	}
-	
+
 	// Key doesn't exist or is expired, set it
 	s.data[key] = entry{
 		value:     value,
@@ -212,13 +258,25 @@ func (s *Store) SetRemote(key string, valueJSON []byte, writtenAt int64, expires
 	if s.closed.Load() {
 		return ErrClosed
 	}
+	// Redis is the shared source of truth; remote gossip does not apply.
+	if s.redis != nil {
+		return nil
+	}
 
+	now := time.Now().UnixNano()
+	if expiresAt != noExpirationUnixNanos && now >= expiresAt {
+		return nil
+	}
 	value := s.decodeValue(key, valueJSON)
 
 	s.mu.Lock()
-	if existing, ok := s.data[key]; ok && existing.writtenAt > writtenAt {
-		s.mu.Unlock()
-		return nil // stale gossip — local entry is newer
+	if existing, ok := s.data[key]; ok {
+		if existing.writtenAt > writtenAt {
+			s.mu.Unlock()
+			return nil // stale gossip — local entry is newer
+		}
+	} else {
+		s.evictIfFullLocked(now)
 	}
 	s.data[key] = entry{value: value, writtenAt: writtenAt, expiresAt: expiresAt}
 	s.mu.Unlock()
@@ -232,6 +290,14 @@ func (s *Store) Get(key string) (any, error) {
 	}
 	if s.closed.Load() {
 		return nil, ErrClosed
+	}
+
+	if s.redis != nil {
+		data, err := s.redis.get(key)
+		if err != nil {
+			return nil, err
+		}
+		return s.decodeValue(key, data), nil
 	}
 
 	now := time.Now().UnixNano()
@@ -264,6 +330,14 @@ func (s *Store) GetAndDelete(key string) (any, error) {
 		return nil, ErrClosed
 	}
 
+	if s.redis != nil {
+		data, err := s.redis.getDel(key)
+		if err != nil {
+			return nil, err
+		}
+		return s.decodeValue(key, data), nil
+	}
+
 	now := time.Now().UnixNano()
 
 	s.mu.Lock()
@@ -289,6 +363,10 @@ func (s *Store) Delete(key string) (bool, error) {
 	}
 	if s.closed.Load() {
 		return false, ErrClosed
+	}
+
+	if s.redis != nil {
+		return s.redis.del(key)
 	}
 
 	deletedAt := time.Now().UnixNano()
@@ -320,6 +398,9 @@ func (s *Store) DeleteRemote(key string, deletedAt int64) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
+	if s.redis != nil {
+		return nil
+	}
 
 	s.mu.Lock()
 	if existing, ok := s.data[key]; ok && existing.writtenAt > deletedAt {
@@ -331,9 +412,10 @@ func (s *Store) DeleteRemote(key string, deletedAt int64) error {
 	return nil
 }
 
-// Len returns the number of currently non-expired keys.
+// Len returns the number of currently non-expired keys in memory mode.
+// In Redis mode, Len always returns 0 because keys live in the remote Redis store.
 func (s *Store) Len() int {
-	if s.closed.Load() {
+	if s.closed.Load() || s.redis != nil {
 		return 0
 	}
 
@@ -352,14 +434,54 @@ func (s *Store) Len() int {
 	return total
 }
 
-// Close stops background cleanup and prevents further operations.
+// Close stops background cleanup (or closes Redis) and prevents further operations.
 func (s *Store) Close() error {
+	var closeErr error
 	s.stopOnce.Do(func() {
 		s.closed.Store(true)
 		close(s.stopCh)
+		if s.redis != nil {
+			closeErr = s.redis.close()
+		}
 	})
 	s.cleanupWg.Wait()
-	return nil
+	return closeErr
+}
+
+// evictIfFullLocked keeps memory usage strictly bounded by maxEntries in memory
+// mode. It first scans up to evictSampleLimit keys to remove expired entries;
+// if the map is still full, it evicts one arbitrary entry.
+// Caller must hold s.mu.Lock().
+func (s *Store) evictIfFullLocked(nowUnixNano int64) {
+	if s.maxEntries <= 0 || len(s.data) < s.maxEntries {
+		return
+	}
+	checked := 0
+	evicted := false
+	for k, v := range s.data {
+		if isExpired(v, nowUnixNano) {
+			delete(s.data, k)
+			evicted = true
+		}
+		checked++
+		if checked >= evictSampleLimit {
+			break
+		}
+	}
+	if evicted && len(s.data) < s.maxEntries {
+		return
+	}
+	for len(s.data) >= s.maxEntries {
+		var victim string
+		for k := range s.data {
+			victim = k
+			break
+		}
+		if victim == "" {
+			return
+		}
+		delete(s.data, victim)
+	}
 }
 
 func (s *Store) cleanupLoop() {
@@ -403,8 +525,15 @@ func (s *Store) validateMutable(key string, ttl time.Duration) error {
 	return nil
 }
 
-// decodeValue uses the registered decoder for the key's prefix, falling back
-// to raw []byte if no decoder matches.
+// marshalValue serializes values for Redis storage. JSON encoding preserves
+// strings, numbers, structs, and maps cleanly across processes.
+func marshalValue(value any) ([]byte, error) {
+	return sonic.Marshal(value)
+}
+
+// decodeValue uses the registered decoder for the key's prefix. If no decoder
+// matches, JSON strings are decoded back to string so callers storing string
+// tokens/IDs see the same Go type as in-memory mode; otherwise raw []byte is returned.
 func (s *Store) decodeValue(key string, valueJSON []byte) any {
 	s.decoderMu.RLock()
 
@@ -422,6 +551,12 @@ func (s *Store) decodeValue(key string, valueJSON []byte) any {
 	if bestDecode != nil {
 		if v, err := bestDecode(valueJSON); err == nil {
 			return v
+		}
+	}
+	if len(valueJSON) >= 2 && valueJSON[0] == '"' && valueJSON[len(valueJSON)-1] == '"' {
+		var str string
+		if err := sonic.Unmarshal(valueJSON, &str); err == nil {
+			return str
 		}
 	}
 	return valueJSON

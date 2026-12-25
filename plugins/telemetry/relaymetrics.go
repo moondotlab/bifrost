@@ -27,7 +27,12 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 		if relayName == "" {
 			continue
 		}
-		values := make([]string, len(relayMetricLabelNames), len(relayMetricLabelNames)+len(p.relayCustomLabels))
+		var values []string
+		if p.lowCardinalityMode {
+			values = make([]string, 5, 5+len(p.relayCustomLabels))
+		} else {
+			values = make([]string, len(relayMetricLabelNames), len(relayMetricLabelNames)+len(p.relayCustomLabels))
+		}
 		values[0] = relayName
 		values[1] = schemas.RelayMethodLabel(schemas.GetStringAttr(span.Attributes, schemas.AttrHTTPRequestMethod))
 		values[2] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayRoutePath)
@@ -40,14 +45,16 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 				values[4] = "_OTHER"
 			}
 		}
-		for i, key := range []string{
-			schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
-			schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
-			schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
-			schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
-			schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
-		} {
-			values[i+5] = schemas.GetStringAttr(span.Attributes, key)
+		if !p.lowCardinalityMode {
+			for i, key := range []string{
+				schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
+				schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
+				schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
+				schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
+				schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
+			} {
+				values[i+5] = schemas.GetStringAttr(span.Attributes, key)
+			}
 		}
 		// Custom labels are read from the trace's dimensions (x-bf-dim-*): relay metrics are
 		// recorded from the completed trace, where no request context is left.

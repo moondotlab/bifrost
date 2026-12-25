@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -251,8 +252,17 @@ func (h *MCPServerHandler) serveMCPStream(ctx *fasthttp.RequestCtx, bifrostCtx *
 	ctx.SetUserValue(schemas.BifrostContextKeyTransportPostHookCompleter, &completerSlot)
 	traceCompleter, _ := ctx.UserValue(schemas.BifrostContextKeyTraceCompleter).(func([]schemas.PluginLogEntry))
 
+	var panicked atomic.Bool
 	go func() {
 		defer close(handled)
+		defer func() {
+			if r := recover(); r != nil {
+				panicked.Store(true)
+				if logger != nil {
+					logger.Error("recovered from panic in MCP stream transport handler: %s\n%s", lib.PanicSummary(r), debug.Stack())
+				}
+			}
+		}()
 		h.transport.Handle(w, req)
 	}()
 
@@ -260,6 +270,10 @@ func (h *MCPServerHandler) serveMCPStream(ctx *fasthttp.RequestCtx, bifrostCtx *
 	case <-w.streaming:
 	case <-handled:
 		cancel()
+		if panicked.Load() && !w.wroteHeader {
+			SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
+			return
+		}
 		w.copyHeaders(ctx)
 		ctx.SetBody(w.body)
 		return
@@ -284,6 +298,11 @@ func (h *MCPServerHandler) serveMCPStream(ctx *fasthttp.RequestCtx, bifrostCtx *
 func streamMCP(bifrostCtx *schemas.BifrostContext, cancel context.CancelFunc, reader *lib.SSEStreamReader, handled <-chan struct{}, completerSlot *atomic.Value, traceCompleter func([]schemas.PluginLogEntry)) {
 	var transportLogs []schemas.PluginLogEntry
 	defer func() {
+		if r := recover(); r != nil {
+			if logger != nil {
+				logger.Error("recovered from panic in MCP SSE stream goroutine: %s\n%s", lib.PanicSummary(r), debug.Stack())
+			}
+		}
 		// Run the deferred transport post-hook completer before cancelling the
 		// context so plugins see a live context. Errors are logged server-side
 		// only — the stream is already closing.

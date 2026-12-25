@@ -1464,9 +1464,16 @@ func (t *Tracer) FlushExpiredTrace(trace *schemas.Trace) {
 	if t == nil || trace == nil {
 		return
 	}
-	t.deferredCompletions.Delete(trace.TraceID)
+	// TraceStore keys deferredCompletions and flushHolds exclusively by InternalID
+	// (falling back to TraceID only when InternalID is empty). Never delete external
+	// TraceID separately, or an expiring child trace could strip an active parent's hold.
+	internalKey := trace.InternalID
+	if internalKey == "" {
+		internalKey = trace.TraceID
+	}
+	t.deferredCompletions.Delete(internalKey)
 	t.flushHoldsMu.Lock()
-	t.flushHolds.Delete(trace.TraceID)
+	t.flushHolds.Delete(internalKey)
 	t.flushHoldsMu.Unlock()
 	// Spans left open would export with a zero EndTime, so close them as timed out.
 	now := time.Now()

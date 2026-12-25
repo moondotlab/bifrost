@@ -30,8 +30,9 @@ type UpstreamConn struct {
 	writeMu sync.Mutex
 	readMu  sync.Mutex
 
-	closed     atomic.Bool
-	validating atomic.Bool // guards concurrent ValidateIdleHeartbeat calls
+	closed           atomic.Bool
+	validating       atomic.Bool // guards concurrent ValidateIdleHeartbeat calls
+	releasedFromPool atomic.Bool // ensures Pool.Return/Discard decrements inFlight exactly once
 }
 
 // newUpstreamConn creates a new UpstreamConn wrapping the given websocket connection.

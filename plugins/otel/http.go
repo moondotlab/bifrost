@@ -28,8 +28,8 @@ func NewOtelClientHTTP(endpoint string, headers map[string]string, tlsCACert str
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// The global proxy when it is enabled for API traffic, else the environment.
 	transport.Proxy = network.DefaultProxyFunc(network.ClientPurposeAPI)
-	transport.MaxIdleConns = 100
-	transport.MaxIdleConnsPerHost = 10
+	transport.MaxIdleConns = 200
+	transport.MaxIdleConnsPerHost = 100
 	transport.IdleConnTimeout = 120 * time.Second
 
 	tlsConfig, err := buildTLSConfig(tlsCACert, insecureMode)
@@ -73,9 +73,10 @@ func (c *OtelClientHTTP) Emit(ctx context.Context, rs []*ResourceSpan) error {
 		return err
 	}
 	defer resp.Body.Close()
+	// Always drain a bounded response body so Go's HTTP transport can reuse
+	// the keep-alive connection on 2xx responses without risking unbounded reads.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
-		// Discard the body to avoid leaking memory
-		_, _ = io.Copy(io.Discard, resp.Body)
 		logger.Error("[otel] collector at %s returned status %s", c.endpoint, resp.Status)
 		return fmt.Errorf("collector returned %s", resp.Status)
 	}

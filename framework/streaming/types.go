@@ -159,11 +159,13 @@ type StreamAccumulator struct {
 	PassthroughHeaders    map[string]string // Headers from passthrough response
 	PassthroughPath       string            // Stripped provider path, e.g. "/v1/chat/completions"
 
-	IsComplete     bool
-	FinalTimestamp time.Time
-	mu             sync.Mutex
-	Timestamp      time.Time
-	refCount       atomic.Int64
+	IsComplete       bool
+	FinalTimestamp   time.Time
+	mu               sync.Mutex
+	Timestamp        time.Time
+	refCount         atomic.Int64
+	approxBytes      int64 // estimated accumulated payload bytes; guarded by mu
+	contentTruncated bool  // true once maxBytesPerStream was reached; metadata still captured
 
 	// Pause/Resume gate state. All guarded by mu.
 	// gateState transitions: Active -> Paused -> Active (replay) | Ended.

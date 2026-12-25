@@ -59,6 +59,7 @@ settings.local.json
 .cursor/
 .claude/*
 !.claude/skills/
+!.claude/workflows/
 
 # Python specific
 **/__pycache__/**

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -36,7 +37,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-var loggingSkipPaths = []string{"/health", "/_next", "/api/dev/"}
+var loggingSkipPaths = []string{"/health", "/livez", "/readyz", "/_next", "/api/dev/"}
 var realtimeTransportPaths = buildRealtimeTransportPathSet()
 
 // apiPathPrefix is the route prefix whose responses must never be served from a shared cache.
@@ -172,7 +173,98 @@ func webSocketPeer(conn *ws.Conn) (remote string) {
 // base-path middleware is added outermost only when server.base_path is
 // configured, so the default chain is unchanged.
 func ServerRootHandler(cors *CorsMiddleware, config *lib.Config, router fasthttp.RequestHandler) fasthttp.RequestHandler {
-	return RequestBodyMiddleware(config)(BasePathRootHandler(config, SecurityHeadersMiddleware()(cors.Middleware()(RecoveryMiddleware(cors)(RequestDecompressionMiddleware(config)(router))))))
+	inner := RequestBodyMiddleware(config)(BasePathRootHandler(config, SecurityHeadersMiddleware()(cors.Middleware()(RecoveryMiddleware(cors)(RequestDecompressionMiddleware(config)(router))))))
+	return func(ctx *fasthttp.RequestCtx) {
+		defer func() {
+			if r := recover(); r != nil {
+				if logger != nil {
+					logger.Error("recovered from panic in root middleware: %s\n%s", lib.PanicSummary(r), debug.Stack())
+				}
+				ctx.Response.Reset()
+				applySecurityHeaders(ctx)
+				if cors != nil {
+					if cfg := cors.config.Load(); cfg != nil {
+						cors.applyHeaders(ctx, cfg)
+					}
+				}
+				restoreCorrelationHeaders(ctx)
+				SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
+			}
+		}()
+		inner(ctx)
+	}
+}
+
+var errRequestBodyBudgetExhausted = errors.New("request body memory budget exhausted")
+
+// atomicByteBudget enforces a process-wide byte limit without a global mutex.
+type atomicByteBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func (b *atomicByteBudget) tryAcquire(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	for {
+		cur := b.used.Load()
+		if cur+n > b.limit {
+			return false
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (b *atomicByteBudget) release(n int64) {
+	if n > 0 {
+		b.used.Add(-n)
+	}
+}
+
+// requestBodyBudgetCap returns the process-wide byte budget for pre-auth
+// buffered request bodies. Defaults to max(4 * limit, 256 MiB) and can be
+// overridden with BIFROST_REQUEST_BODY_BUDGET_MB.
+func requestBodyBudgetCap(limit int) int64 {
+	if raw := strings.TrimSpace(os.Getenv("BIFROST_REQUEST_BODY_BUDGET_MB")); raw != "" {
+		if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
+			return mb * 1024 * 1024
+		}
+	}
+	budget := int64(limit) * 4
+	const minBudget int64 = 256 * 1024 * 1024
+	if budget < minBudget {
+		budget = minBudget
+	}
+	return budget
+}
+
+// budgetedBodyReader charges bytes read from a chunked request stream against a
+// process-wide lock-free byte budget so concurrent chunked bodies cannot exhaust memory.
+type budgetedBodyReader struct {
+	r        io.Reader
+	budget   *atomicByteBudget
+	acquired int64
+}
+
+func (b *budgetedBodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		if !b.budget.tryAcquire(int64(n)) {
+			return n, errRequestBodyBudgetExhausted
+		}
+		b.acquired += int64(n)
+	}
+	return n, err
+}
+
+func (b *budgetedBodyReader) release() {
+	if b.acquired > 0 {
+		b.budget.release(b.acquired)
+		b.acquired = 0
+	}
 }
 
 // drainRequestBodyStream discards what the handler left unread of a streamed request body, so the
@@ -213,6 +305,7 @@ func drainRequestBodyStream(ctx *fasthttp.RequestCtx) bool {
 // drained; the response closes the connection, as the buffering server's 413 did.
 func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
 	limit := requestBodyCap(config)
+	budget := &atomicByteBudget{limit: requestBodyBudgetCap(limit)}
 	tooLarge := lib.RequestErrorHandler(limit>>20, func(format string, args ...any) {
 		if logger != nil {
 			logger.Warn(format, args...)
@@ -238,11 +331,21 @@ func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
 				return
 			}
 			if contentLength < 0 {
-				// Chunked: read at most one byte past the limit, so an oversized body is
-				// refused without being held.
-				body, err := io.ReadAll(io.LimitReader(ctx.RequestBodyStream(), int64(limit)+1))
+				// Chunked: read at most one byte past the limit, charging each read
+				// against the process-wide memory budget so concurrent chunked bodies
+				// cannot stack up without bound.
+				br := &budgetedBodyReader{
+					r:      io.LimitReader(ctx.RequestBodyStream(), int64(limit)+1),
+					budget: budget,
+				}
+				defer br.release()
+				body, err := io.ReadAll(br)
 				if err != nil {
-					SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+					if errors.Is(err, errRequestBodyBudgetExhausted) {
+						SendError(ctx, fasthttp.StatusServiceUnavailable, "server busy: request body memory budget exhausted")
+					} else {
+						SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+					}
 					ctx.SetConnectionClose()
 					return
 				}
@@ -252,12 +355,22 @@ func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
 					return
 				}
 				ctx.Request.SetBodyRaw(body)
-			} else if body := ctx.Request.Body(); len(body) != contentLength {
-				// Body() reads the stream into the pooled body buffer; a short read means
-				// the connection failed mid-body.
-				SendError(ctx, fasthttp.StatusBadRequest, "failed to read request body: incomplete body")
-				ctx.SetConnectionClose()
-				return
+			} else {
+				if contentLength > 0 {
+					if !budget.tryAcquire(int64(contentLength)) {
+						SendError(ctx, fasthttp.StatusServiceUnavailable, "server busy: request body memory budget exhausted")
+						ctx.SetConnectionClose()
+						return
+					}
+					defer budget.release(int64(contentLength))
+				}
+				if body := ctx.Request.Body(); len(body) != contentLength {
+					// Body() reads the stream into the pooled body buffer; a short read means
+					// the connection failed mid-body.
+					SendError(ctx, fasthttp.StatusBadRequest, "failed to read request body: incomplete body")
+					ctx.SetConnectionClose()
+					return
+				}
 			}
 			next(ctx)
 		}
@@ -2101,6 +2214,8 @@ var apiSystemWhitelistedRoutes = []string{
 	// Client ID Metadata Document
 	"/api/oauth/client-metadata.json",
 	"/health",
+	"/livez",
+	"/readyz",
 	"/login",
 	"/favicon.ico",
 	"/assets/*",

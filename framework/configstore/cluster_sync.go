@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 )
 
 const (
@@ -71,7 +72,20 @@ func (s *RDBConfigStore) ListenClusterEvents(ctx context.Context, channel string
 
 	for ctx.Err() == nil {
 		connCtx, cancelConn := context.WithTimeout(ctx, 10*time.Second)
-		conn, err := pgx.Connect(connCtx, s.listenDSN)
+		var conn *pgx.Conn
+		var err error
+		connectedViaPoolHelper := false
+		if db := s.DB(); db != nil {
+			if sqlDB, dbErr := db.DB(); dbErr == nil {
+				if c, ok, cErr := postgresconn.ConnectUnpooled(connCtx, sqlDB); ok {
+					conn, err = c, cErr
+					connectedViaPoolHelper = true
+				}
+			}
+		}
+		if !connectedViaPoolHelper {
+			conn, err = pgx.Connect(connCtx, s.listenDSN)
+		}
 		cancelConn()
 		if err != nil {
 			if ctx.Err() != nil {

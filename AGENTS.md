@@ -743,9 +743,25 @@ Run: `make run-e2e FLOW=<feature>`
 
 ---
 
+## Clean Code & After-Change Gate
+
+- Follow [docs/contributing/clean-code.md](docs/contributing/clean-code.md) on every change: reuse existing helpers before writing new ones, build only what is asked, fix root causes in shared paths, keep modules single-responsibility and layered, keep functions short with early returns, never swallow errors silently, and delete dead code.
+- **After every code change of our own (once affected tests pass, before commit)**, run the **`after-change`** workflow (`Review → Fix & Cleanup → E2E`); external PRs use `/review-pr`. Docs/config-only changes with no runtime behavior validate affected artifacts and skip the full pipeline.
+- Keep refactors separate from behavior changes (`refactor` commits vs `feat`/`fix` commits). Add behavioral tests that would fail without the change; UI changes require matching before-and-after screenshots.
+
+## Multi-Agent & Git Worktree Discipline
+
+- Use a dedicated branch inside a linked git worktree for implementation, builds, tests, and verification rather than accumulating uncommitted changes in a shared checkout.
+- Before modifying files with another agent's uncommitted edits, or running tree-wide operations (`git stash`, `reset`, `checkout`, renames, version bumps), coordinate first. Never discard, revert, or reformat hunks that are not yours.
+- Stop every temporary process you started (servers, watchers, verification containers) once done, and remove a task worktree only after its commits are merged and its status is clean.
+- Use Conventional Commits (`type(scope): subject`), staging only your own changes; never auto-commit or push without explicit authorization.
+
 ## Claude Code Skills
 
-Skills are available via `/skill-name`:
+Skills are available via `/skill-name` (and `.agents/skills/` for Codex/Antigravity):
+
+### `/after-change`
+General 3-phase post-change gate (**Review** with 3 parallel read-only reviewers + 1 adversarial verifier → **Fix & Cleanup** in one pass → **E2E** verification with at most 1 bounded fix/retest round). See [docs/contributing/clean-code.md](docs/contributing/clean-code.md#after-every-change-review-fix-e2e), [.agents/skills/after-change/SKILL.md](.agents/skills/after-change/SKILL.md) (symlinked at `.claude/skills/after-change`), and [.claude/workflows/after-change.js](.claude/workflows/after-change.js). Keep all three aligned when updating this procedure.
 
 ### `/docs-writer <feature-name>`
 Write, update, or review Mintlify MDX documentation. Researches UI code, Go handlers, and config schema. Validates `config.json` examples against `transports/config.schema.json`. Outputs docs with Web UI / API / config.json tabs.

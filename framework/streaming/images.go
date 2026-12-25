@@ -160,9 +160,8 @@ func (a *Accumulator) processAccumulatedImageStreamingChunks(requestID string, b
 			// Use latency from provider
 			data.Latency = lastChunk.Delta.ExtraFields.Latency
 		}
-	} else if acc.StartTimestamp.IsZero() || acc.FinalTimestamp.IsZero() {
-		data.Latency = 0
-	} else {
+	}
+	if data.Latency == 0 && !acc.StartTimestamp.IsZero() && !acc.FinalTimestamp.IsZero() {
 		data.Latency = acc.FinalTimestamp.Sub(acc.StartTimestamp).Nanoseconds() / 1e6
 	}
 	data.EndTimestamp = acc.FinalTimestamp
