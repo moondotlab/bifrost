@@ -31,6 +31,15 @@ jobs:
             transports/go.sum
             plugins/*/go.sum
 
+      - name: Initialize local Go workspace
+        run: |
+          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./tests/cmd/seed ./transports
+
+      - name: Prepare embedded UI placeholder for Go build
+        run: |
+          mkdir -p transports/bifrost-http/ui
+          touch transports/bifrost-http/ui/index.html
+
       - name: Build bifrost-http
         working-directory: ./transports
         run: go build ./bifrost-http/...
