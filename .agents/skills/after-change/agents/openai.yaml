@@ -1,0 +1,4 @@
+interface:
+  display_name: "After Change"
+  short_description: "Review, fix, and verify Bifrost changes"
+  default_prompt: "Use $after-change to review, fix, and end-to-end verify the current Bifrost change."
