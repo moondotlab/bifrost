@@ -1,0 +1,77 @@
+name: Fork CI
+
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-build-and-test:
+    name: Go build and -race unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            core/go.sum
+            framework/go.sum
+            transports/go.sum
+            plugins/*/go.sum
+
+      - name: Initialize local Go workspace
+        run: |
+          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./tests/cmd/seed ./transports
+
+      - name: Prepare embedded UI placeholder for Go build
+        run: |
+          mkdir -p transports/bifrost-http/ui
+          touch transports/bifrost-http/ui/index.html
+
+      - name: Build bifrost-http
+        working-directory: ./transports
+        run: go build ./bifrost-http/...
+
+      - name: Test framework packages (-race)
+        working-directory: ./framework
+        run: |
+          go test -race ./kvstore/... ./streaming/... ./tracing/... -count=1
+          go test -race -run=TestExtractExpiresAtTTL ./vectorstore/... -count=1
+
+      - name: Test plugins (-race)
+        run: |
+          (cd plugins/telemetry && go test -race ./... -count=1)
+          (cd plugins/semanticcache && go test -race ./... -count=1)
+          (cd plugins/otel && go test -race ./... -count=1)
+
+      - name: Test transports (-race)
+        working-directory: ./transports
+        run: |
+          go test -race ./bifrost-http/websocket/... -count=1
+          go test -race -run 'TestHealth|TestRequestBody|TestRecoveryMiddleware|TestServerRootHandler|TestClientGateway|TestClientRateLimitKey' ./bifrost-http/handlers/... -count=1
+
+  helm-and-temps:
+    name: Helm lint and Temps entrypoint test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Test Temps entrypoint config rewrite
+        run: python3 deploy/temps/entrypoint-temps.test.py
+
+      - name: Lint Helm chart
+        run: helm lint helm-charts/bifrost
