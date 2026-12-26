@@ -90,6 +90,12 @@ spec:
                 secretKeyRef:
                   name: usergate-secret
                   key: JWT_PUBLIC_KEY_PEM
+            - name: BIFROST_USERGATE_JWT_JWKS_URLS
+              value: "https://kkpwzowpyfazjxqlhtjs.supabase.co/auth/v1/.well-known/jwks.json,https://owwsrtpgwnucurnhsedd.supabase.co/auth/v1/.well-known/jwks.json"
+            - name: BIFROST_USERGATE_JWT_ISSUERS
+              value: "https://kkpwzowpyfazjxqlhtjs.supabase.co/auth/v1,https://owwsrtpgwnucurnhsedd.supabase.co/auth/v1"
+            - name: BIFROST_USERGATE_JWT_AUDIENCE
+              value: "authenticated"
             - name: BIFROST_USERGATE_REDIS_ADDRS
               value: "redis.bifrost.svc:6379"
             - name: BIFROST_USERGATE_REDIS_KEY_PREFIX
