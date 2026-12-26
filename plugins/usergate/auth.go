@@ -68,10 +68,12 @@ type Authenticator struct {
 	headers           []headerSpec
 	usesDefaultClaims bool
 
-	hmacSecret   []byte
-	publicKey    any
-	validMethods []string
-	parser       *jwt.Parser
+	hmacSecret       []byte
+	staticPublicKeys []any
+	jwks             *jwksCache
+	allowedIssuers   map[string]struct{}
+	validMethods     []string
+	parser           *jwt.Parser
 
 	apiKeyCache *shardedLRU[[sha256.Size]byte, cachedAPIKey]
 	lookup      APIKeyLookup
@@ -120,34 +122,68 @@ func NewAuthenticator(cfg AuthConfig, lookup APIKeyLookup) (*Authenticator, erro
 	}
 
 	if cfg.allowsJWT() {
-		var methods []string
+		methodSet := make(map[string]struct{}, 10)
+		addMethod := func(m string) {
+			if _, ok := methodSet[m]; !ok {
+				methodSet[m] = struct{}{}
+				a.validMethods = append(a.validMethods, m)
+			}
+		}
+
 		if secret := secretVal(cfg.JWTSecret); secret != "" {
 			a.hmacSecret = []byte(secret)
-			methods = append(methods,
-				jwt.SigningMethodHS256.Alg(),
-				jwt.SigningMethodHS384.Alg(),
-				jwt.SigningMethodHS512.Alg(),
-			)
+			addMethod(jwt.SigningMethodHS256.Alg())
+			addMethod(jwt.SigningMethodHS384.Alg())
+			addMethod(jwt.SigningMethodHS512.Alg())
 		}
 		if pemStr := secretVal(cfg.JWTPublicKeyPEM); pemStr != "" {
-			pubKey, pubMethods, err := parsePublicKeyPEM([]byte(pemStr))
+			pubKeys, pubMethods, err := parseAllPublicKeysPEM([]byte(pemStr))
 			if err != nil {
 				return nil, fmt.Errorf("usergate: invalid jwt public key pem: %w", err)
 			}
-			a.publicKey = pubKey
-			methods = append(methods, pubMethods...)
+			a.staticPublicKeys = pubKeys
+			for _, m := range pubMethods {
+				addMethod(m)
+			}
 		}
-		if len(methods) == 0 {
-			return nil, errors.New("usergate: jwt auth enabled but neither jwt_secret nor jwt_public_key_pem is set")
+		if len(cfg.JWTJWKSURLs) > 0 {
+			jc, err := newJWKSCache(cfg.JWTJWKSURLs, time.Duration(cfg.JWTJWKSRefreshSeconds)*time.Second, a.staticPublicKeys)
+			if err != nil {
+				return nil, err
+			}
+			a.jwks = jc
+			// Allow all standard asymmetric algorithms so JWKS key rotations work without restarts.
+			for _, m := range []string{
+				jwt.SigningMethodES256.Alg(),
+				jwt.SigningMethodES384.Alg(),
+				jwt.SigningMethodES512.Alg(),
+				jwt.SigningMethodRS256.Alg(),
+				jwt.SigningMethodRS384.Alg(),
+				jwt.SigningMethodRS512.Alg(),
+				jwt.SigningMethodEdDSA.Alg(),
+			} {
+				addMethod(m)
+			}
 		}
-		a.validMethods = methods
+		if len(a.validMethods) == 0 {
+			return nil, errors.New("usergate: jwt auth enabled but neither jwt_secret, jwt_public_key_pem, nor jwt_jwks_urls is set")
+		}
+
+		if cfg.JWTIssuer != "" || len(cfg.JWTIssuers) > 0 {
+			a.allowedIssuers = make(map[string]struct{}, 1+len(cfg.JWTIssuers))
+			if cfg.JWTIssuer != "" {
+				a.allowedIssuers[cfg.JWTIssuer] = struct{}{}
+			}
+			for _, iss := range cfg.JWTIssuers {
+				if trimmed := strings.TrimSpace(iss); trimmed != "" {
+					a.allowedIssuers[trimmed] = struct{}{}
+				}
+			}
+		}
 
 		opts := []jwt.ParserOption{
 			jwt.WithValidMethods(a.validMethods),
 			jwt.WithExpirationRequired(),
-		}
-		if cfg.JWTIssuer != "" {
-			opts = append(opts, jwt.WithIssuer(cfg.JWTIssuer))
 		}
 		if cfg.JWTAudience != "" {
 			opts = append(opts, jwt.WithAudience(cfg.JWTAudience))
@@ -162,49 +198,80 @@ func NewAuthenticator(cfg AuthConfig, lookup APIKeyLookup) (*Authenticator, erro
 	return a, nil
 }
 
-func parsePublicKeyPEM(pemBytes []byte) (any, []string, error) {
-	block, _ := pem.Decode(pemBytes)
-	if block == nil {
-		return nil, nil, errors.New("no PEM block found")
+// Close stops any background JWKS refresh goroutine owned by this Authenticator.
+func (a *Authenticator) Close() {
+	if a != nil && a.jwks != nil {
+		a.jwks.Close()
 	}
-	var parsed any
-	var err error
-	switch block.Type {
-	case "PUBLIC KEY":
-		parsed, err = x509.ParsePKIXPublicKey(block.Bytes)
-	case "RSA PUBLIC KEY":
-		parsed, err = x509.ParsePKCS1PublicKey(block.Bytes)
-	case "CERTIFICATE":
-		cert, certErr := x509.ParseCertificate(block.Bytes)
-		if certErr != nil {
-			return nil, nil, certErr
-		}
-		parsed = cert.PublicKey
-	default:
-		return nil, nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
+}
 
+func methodsForPublicKey(parsed any) []string {
 	switch parsed.(type) {
 	case *rsa.PublicKey:
-		return parsed, []string{
+		return []string{
 			jwt.SigningMethodRS256.Alg(),
 			jwt.SigningMethodRS384.Alg(),
 			jwt.SigningMethodRS512.Alg(),
-		}, nil
+		}
 	case *ecdsa.PublicKey:
-		return parsed, []string{
+		return []string{
 			jwt.SigningMethodES256.Alg(),
 			jwt.SigningMethodES384.Alg(),
 			jwt.SigningMethodES512.Alg(),
-		}, nil
+		}
 	case ed25519.PublicKey:
-		return parsed, []string{jwt.SigningMethodEdDSA.Alg()}, nil
+		return []string{jwt.SigningMethodEdDSA.Alg()}
 	default:
-		return nil, nil, fmt.Errorf("unsupported public key type %T", parsed)
+		return nil
 	}
+}
+
+func parseAllPublicKeysPEM(pemBytes []byte) ([]any, []string, error) {
+	var keys []any
+	var methods []string
+	seen := make(map[string]struct{}, 6)
+	rest := pemBytes
+	for {
+		block, remaining := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		rest = remaining
+		var parsed any
+		var err error
+		switch block.Type {
+		case "PUBLIC KEY":
+			parsed, err = x509.ParsePKIXPublicKey(block.Bytes)
+		case "RSA PUBLIC KEY":
+			parsed, err = x509.ParsePKCS1PublicKey(block.Bytes)
+		case "CERTIFICATE":
+			cert, certErr := x509.ParseCertificate(block.Bytes)
+			if certErr != nil {
+				return nil, nil, certErr
+			}
+			parsed = cert.PublicKey
+		default:
+			return nil, nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		pubMethods := methodsForPublicKey(parsed)
+		if len(pubMethods) == 0 {
+			return nil, nil, fmt.Errorf("unsupported public key type %T", parsed)
+		}
+		keys = append(keys, parsed)
+		for _, m := range pubMethods {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				methods = append(methods, m)
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil, errors.New("no PEM block found")
+	}
+	return keys, methods, nil
 }
 
 // isValidUserID rejects empty IDs and Redis Cluster hash-tag delimiters ('{', '}')
@@ -342,28 +409,104 @@ func (a *Authenticator) ShouldPassthroughVirtualKey(headers map[string]string) b
 	return false
 }
 
-func (a *Authenticator) keyFunc(t *jwt.Token) (any, error) {
-	switch t.Method.(type) {
-	case *jwt.SigningMethodHMAC:
-		if len(a.hmacSecret) == 0 {
-			return nil, ErrUnauthorized
-		}
-		return a.hmacSecret, nil
-	case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA, *jwt.SigningMethodEd25519:
-		if a.publicKey == nil {
-			return nil, ErrUnauthorized
-		}
-		return a.publicKey, nil
+func keyMatchesMethod(method jwt.SigningMethod, key any) bool {
+	switch method.(type) {
+	case *jwt.SigningMethodECDSA:
+		_, ok := key.(*ecdsa.PublicKey)
+		return ok
+	case *jwt.SigningMethodRSA:
+		_, ok := key.(*rsa.PublicKey)
+		return ok
+	case *jwt.SigningMethodEd25519:
+		_, ok := key.(ed25519.PublicKey)
+		return ok
 	default:
+		return false
+	}
+}
+
+func (a *Authenticator) isIssuerAllowed(issuer string) bool {
+	if len(a.allowedIssuers) == 0 {
+		return true
+	}
+	_, ok := a.allowedIssuers[issuer]
+	return ok
+}
+
+func (a *Authenticator) parseWithClaims(tokenStr string, claims jwt.Claims) (*jwt.Token, error) {
+	var triedKey any
+	tok, err := a.parser.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
+		if _, isHMAC := t.Method.(*jwt.SigningMethodHMAC); isHMAC {
+			if len(a.hmacSecret) == 0 {
+				return nil, ErrUnauthorized
+			}
+			triedKey = a.hmacSecret
+			return a.hmacSecret, nil
+		}
+		if a.jwks != nil {
+			if snap := a.jwks.snapshot.Load(); snap != nil {
+				if kid, ok := t.Header["kid"].(string); ok && kid != "" {
+					if key, found := snap.byKID[kid]; found && keyMatchesMethod(t.Method, key) {
+						triedKey = key
+						return key, nil
+					}
+				}
+				for _, key := range snap.keys {
+					if keyMatchesMethod(t.Method, key) {
+						triedKey = key
+						return key, nil
+					}
+				}
+			}
+		}
+		for _, key := range a.staticPublicKeys {
+			if keyMatchesMethod(t.Method, key) {
+				triedKey = key
+				return key, nil
+			}
+		}
+		return nil, ErrUnauthorized
+	})
+	if err == nil && tok != nil && tok.Valid {
+		return tok, nil
+	}
+	// If the fast-path key didn't verify and it wasn't an HMAC token, try remaining matching candidate keys.
+	if _, isHMAC := triedKey.([]byte); !isHMAC {
+		var candidates []any
+		if a.jwks != nil {
+			if snap := a.jwks.snapshot.Load(); snap != nil {
+				candidates = snap.keys
+			}
+		} else {
+			candidates = a.staticPublicKeys
+		}
+		for _, cand := range candidates {
+			if cand == triedKey {
+				continue
+			}
+			candidate := cand
+			tok, err = a.parser.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
+				if !keyMatchesMethod(t.Method, candidate) {
+					return nil, ErrUnauthorized
+				}
+				return candidate, nil
+			})
+			if err == nil && tok != nil && tok.Valid {
+				return tok, nil
+			}
+		}
+	}
+	if err == nil {
 		return nil, ErrUnauthorized
 	}
+	return nil, err
 }
 
 func (a *Authenticator) verifyJWT(tokenStr string) (*UserIdentity, error) {
 	if a.usesDefaultClaims {
 		var claims defaultJWTClaims
-		token, err := a.parser.ParseWithClaims(tokenStr, &claims, a.keyFunc)
-		if err != nil || !token.Valid || claims.Disabled || !isValidUserID(claims.Subject) {
+		token, err := a.parseWithClaims(tokenStr, &claims)
+		if err != nil || !token.Valid || claims.Disabled || !isValidUserID(claims.Subject) || !a.isIssuerAllowed(claims.Issuer) {
 			return nil, ErrUnauthorized
 		}
 		id := &UserIdentity{
@@ -384,8 +527,8 @@ func (a *Authenticator) verifyJWT(tokenStr string) (*UserIdentity, error) {
 	}
 
 	claims := jwt.MapClaims{}
-	token, err := a.parser.ParseWithClaims(tokenStr, claims, a.keyFunc)
-	if err != nil || !token.Valid {
+	token, err := a.parseWithClaims(tokenStr, claims)
+	if err != nil || !token.Valid || !a.isIssuerAllowed(claimString(claims, "iss")) {
 		return nil, ErrUnauthorized
 	}
 

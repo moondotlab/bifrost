@@ -3,6 +3,7 @@ package usergate
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -73,6 +74,9 @@ type AuthConfig struct {
 	JWTSecret                     *schemas.SecretVar `json:"jwt_secret,omitempty"`
 	JWTPublicKeyPEM               *schemas.SecretVar `json:"jwt_public_key_pem,omitempty"`
 	JWTIssuer                     string             `json:"jwt_issuer,omitempty"`
+	JWTIssuers                    []string           `json:"jwt_issuers,omitempty"`
+	JWTJWKSURLs                   []string           `json:"jwt_jwks_urls,omitempty"`
+	JWTJWKSRefreshSeconds         int                `json:"jwt_jwks_refresh_seconds,omitempty"`
 	JWTAudience                   string             `json:"jwt_audience,omitempty"`
 	ClaimUserID                   string             `json:"claim_user_id,omitempty"`
 	ClaimTier                     string             `json:"claim_tier,omitempty"`
@@ -208,6 +212,17 @@ func ConfigFromEnv() *Config {
 	if v := strings.TrimSpace(os.Getenv("BIFROST_USERGATE_JWT_ISSUER")); v != "" {
 		cfg.Auth.JWTIssuer = v
 	}
+	if issuers := splitCSVEnv("BIFROST_USERGATE_JWT_ISSUERS"); len(issuers) > 0 {
+		cfg.Auth.JWTIssuers = issuers
+	}
+	if jwksURLs := splitCSVEnv("BIFROST_USERGATE_JWT_JWKS_URLS"); len(jwksURLs) > 0 {
+		cfg.Auth.JWTJWKSURLs = jwksURLs
+	}
+	if v := os.Getenv("BIFROST_USERGATE_JWT_JWKS_REFRESH_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.Auth.JWTJWKSRefreshSeconds = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("BIFROST_USERGATE_JWT_AUDIENCE")); v != "" {
 		cfg.Auth.JWTAudience = v
 	}
@@ -297,6 +312,9 @@ func (c *Config) applyDefaults() {
 	if c.Auth.APIKeyNegativeCacheTTLSeconds <= 0 {
 		c.Auth.APIKeyNegativeCacheTTLSeconds = defaultAPIKeyNegativeCacheTTLSec
 	}
+	if len(c.Auth.JWTJWKSURLs) > 0 && c.Auth.JWTJWKSRefreshSeconds <= 0 {
+		c.Auth.JWTJWKSRefreshSeconds = defaultJWKSRefreshSeconds
+	}
 
 	if c.Redis.KeyPrefix == "" {
 		c.Redis.KeyPrefix = defaultRedisKeyPrefix
@@ -382,8 +400,14 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("usergate: unsupported auth mode %q (use %q, %q, or %q)", c.Auth.Mode, AuthModeJWT, AuthModeAPIKey, AuthModeBoth)
 	}
-	if c.Auth.allowsJWT() && secretVal(c.Auth.JWTSecret) == "" && secretVal(c.Auth.JWTPublicKeyPEM) == "" {
-		return errors.New("usergate: jwt auth enabled without jwt_secret or jwt_public_key_pem")
+	if c.Auth.allowsJWT() && secretVal(c.Auth.JWTSecret) == "" && secretVal(c.Auth.JWTPublicKeyPEM) == "" && len(c.Auth.JWTJWKSURLs) == 0 {
+		return errors.New("usergate: jwt auth enabled without jwt_secret, jwt_public_key_pem, or jwt_jwks_urls")
+	}
+	for _, rawURL := range c.Auth.JWTJWKSURLs {
+		parsed, err := url.ParseRequestURI(rawURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("usergate: invalid jwt_jwks_url %q", rawURL)
+		}
 	}
 	if strings.ContainsAny(c.Redis.KeyPrefix, "{}") {
 		return fmt.Errorf("usergate: redis key_prefix %q must not contain '{' or '}'", c.Redis.KeyPrefix)
@@ -411,6 +435,9 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		JWTSecret                     string   `json:"jwt_secret,omitempty"`
 		JWTPublicKeyPEM               string   `json:"jwt_public_key_pem,omitempty"`
 		JWTIssuer                     string   `json:"jwt_issuer,omitempty"`
+		JWTIssuers                    []string `json:"jwt_issuers,omitempty"`
+		JWTJWKSURLs                   []string `json:"jwt_jwks_urls,omitempty"`
+		JWTJWKSRefreshSeconds         int      `json:"jwt_jwks_refresh_seconds,omitempty"`
 		JWTAudience                   string   `json:"jwt_audience,omitempty"`
 		ClaimUserID                   string   `json:"claim_user_id,omitempty"`
 		ClaimTier                     string   `json:"claim_tier,omitempty"`
@@ -471,6 +498,9 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			JWTSecret:                     schemas.SecretVarAsString(c.Auth.JWTSecret),
 			JWTPublicKeyPEM:               schemas.SecretVarAsString(c.Auth.JWTPublicKeyPEM),
 			JWTIssuer:                     c.Auth.JWTIssuer,
+			JWTIssuers:                    c.Auth.JWTIssuers,
+			JWTJWKSURLs:                   c.Auth.JWTJWKSURLs,
+			JWTJWKSRefreshSeconds:         c.Auth.JWTJWKSRefreshSeconds,
 			JWTAudience:                   c.Auth.JWTAudience,
 			ClaimUserID:                   c.Auth.ClaimUserID,
 			ClaimTier:                     c.Auth.ClaimTier,
