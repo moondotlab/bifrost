@@ -357,9 +357,11 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 	// turns execute. Authenticate here and opt the compact immutable *UserIdentity
 	// into realtime turn propagation so PreLLMHook/PostLLMHook meter each turn in
 	// isolation without leaking an upgrade-level reservation.
+	// Use SetValue (not SetTrustedValue) on the HTTP transport path because
+	// TransportInterceptorMiddleware only copies GetUserValues() onto fasthttp.RequestCtx.
 	if p.isRealtimeSessionHandshake(req) {
 		ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
-		ctx.SetTrustedValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
+		ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		ctx.SetValueForRealtimeTurns(realtimeIdentityContextKey, identity)
 		ctx.SetValueForRealtimeTurns(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		return nil, nil
@@ -370,7 +372,7 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		return staticErrorResponse(deny.status, deny.body, retryAfter), nil
 	}
 	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
-	ctx.SetTrustedValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
+	ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 	ctx.SetValue(leaseContextKey, lease)
 	return nil, nil
 }
