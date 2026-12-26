@@ -41,7 +41,12 @@ No public TCP 6443 exposure and no cluster credentials in GitHub Secrets are req
 
 - **New users (JWT or `sk-ug-...` API keys)**: authenticated by `usergate` with atomic per-user Redis Lua RPM/TPM limits, reserve/settle billing (`enforce_balance=true`), and async ClickHouse usage events (`bifrost.user_usage_events`).
 - **Legacy callers (`x-bf-vk` / `sk-bf-...`)**: transparently passed through (`0 allocs/op`) to `plugins/governance` so `kavobot-official-gateway/1.0` keeps running with zero interruption. Smuggling `x-bf-vk` alongside a `sk-ug-` key is blocked from bypassing `usergate`.
-- **JWT keys**: `secret/usergate-secret` (`JWT_PUBLIC_KEY_PEM`, mounted by gateways) holds the ES256 public key; `secret/usergate-jwt-signing-key` (`JWT_PRIVATE_KEY_PEM`) holds the initial signing key. Swap `JWT_PUBLIC_KEY_PEM` when wiring your production IdP.
+- **JWT keys (Production + Staging Supabase)**:
+  - Auto-refreshes JWKS every 15m (`BIFROST_USERGATE_JWT_JWKS_URLS`) for both:
+    - Production: `https://kkpwzowpyfazjxqlhtjs.supabase.co/auth/v1`
+    - Staging/Test: `https://owwsrtpgwnucurnhsedd.supabase.co/auth/v1`
+  - Requires `aud: "authenticated"` (`BIFROST_USERGATE_JWT_AUDIENCE`) and enforces `BIFROST_USERGATE_JWT_ISSUERS`.
+  - `secret/usergate-secret` (`JWT_PUBLIC_KEY_PEM`) stores both ES256 public keys concatenated as an offline startup fallback seed.
 
 #### Provisioning a User Key & Balance in Redis
 
