@@ -150,6 +150,8 @@ type UserGatePlugin struct {
 	settleWG             sync.WaitGroup
 	settleMu             sync.RWMutex
 	settleClosed         bool
+	invCancel            context.CancelFunc
+	invWG                sync.WaitGroup
 	droppedSettlements   atomic.Uint64
 	failedSettlements    atomic.Uint64
 	unmatchedSettlements atomic.Uint64
@@ -232,6 +234,17 @@ func InitWithDeps(
 		for range cp.Quota.SettleWorkers {
 			p.settleWG.Add(1)
 			go p.runSettleWorker()
+		}
+	}
+	if auth != nil && auth.apiKeyCache != nil {
+		if bus, ok := quota.(APIKeyInvalidationBus); ok {
+			invCtx, invCancel := context.WithCancel(context.Background())
+			p.invCancel = invCancel
+			p.invWG.Add(1)
+			go func() {
+				defer p.invWG.Done()
+				_ = bus.SubscribeAPIKeyInvalidations(invCtx, auth.InvalidateAPIKeyHash)
+			}()
 		}
 	}
 	return p
@@ -346,7 +359,7 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 	// isolation without leaking an upgrade-level reservation.
 	if p.isRealtimeSessionHandshake(req) {
 		ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
-		ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
+		ctx.SetTrustedValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		ctx.SetValueForRealtimeTurns(realtimeIdentityContextKey, identity)
 		ctx.SetValueForRealtimeTurns(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		return nil, nil
@@ -357,7 +370,7 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		return staticErrorResponse(deny.status, deny.body, retryAfter), nil
 	}
 	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
-	ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
+	ctx.SetTrustedValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 	ctx.SetValue(leaseContextKey, lease)
 	return nil, nil
 }
@@ -823,7 +836,20 @@ func (p *UserGatePlugin) CreateAPIKey(ctx context.Context, identity *UserIdentit
 	return rawKey, keyHashHex, nil
 }
 
-// PutAPIKey stores or replaces an API key identity by SHA-256 hex hash and evicts the local L1 cache.
+func (p *UserGatePlugin) publishKeyInvalidations(ctx context.Context, keyHashes []string) {
+	if p == nil || len(keyHashes) == 0 || p.quota == nil {
+		return
+	}
+	bus, ok := p.quota.(APIKeyInvalidationBus)
+	if !ok {
+		return
+	}
+	if err := bus.PublishAPIKeyInvalidations(ctx, keyHashes); err != nil && p.logger != nil {
+		p.logger.Warn("usergate: failed to publish API key invalidation: %v", err)
+	}
+}
+
+// PutAPIKey stores or replaces an API key identity by SHA-256 hex hash and evicts the local and peer L1 caches.
 func (p *UserGatePlugin) PutAPIKey(ctx context.Context, keyHashHex string, identity *UserIdentity) error {
 	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
 		return err
@@ -844,6 +870,7 @@ func (p *UserGatePlugin) PutAPIKey(ctx context.Context, keyHashHex string, ident
 	if p.auth != nil {
 		p.auth.InvalidateAPIKeyHash(keyHashHex)
 	}
+	p.publishKeyInvalidations(ctx, []string{keyHashHex})
 	return nil
 }
 
@@ -858,7 +885,7 @@ func (p *UserGatePlugin) GetAPIKey(ctx context.Context, keyHashHex string) (*Use
 	return p.quota.LookupAPIKey(ctx, keyHashHex)
 }
 
-// DeleteAPIKey deletes an API key by SHA-256 hex hash and evicts the local L1 cache.
+// DeleteAPIKey deletes an API key by SHA-256 hex hash and evicts the local and peer L1 caches.
 func (p *UserGatePlugin) DeleteAPIKey(ctx context.Context, keyHashHex string) (bool, error) {
 	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
 		return false, err
@@ -873,6 +900,9 @@ func (p *UserGatePlugin) DeleteAPIKey(ctx context.Context, keyHashHex string) (b
 	}
 	if p.auth != nil {
 		p.auth.InvalidateAPIKeyHash(keyHashHex)
+	}
+	if deleted {
+		p.publishKeyInvalidations(ctx, []string{keyHashHex})
 	}
 	return deleted, nil
 }
@@ -907,6 +937,7 @@ func (p *UserGatePlugin) RevokeUserAPIKeys(ctx context.Context, userID string) (
 			p.auth.InvalidateAPIKeyHash(h)
 		}
 	}
+	p.publishKeyInvalidations(ctx, hashes)
 	return hashes, nil
 }
 
@@ -1101,6 +1132,11 @@ func (p *UserGatePlugin) Cleanup() error {
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
+		}
+
+		if p.invCancel != nil {
+			p.invCancel()
+			p.invWG.Wait()
 		}
 
 		if p.auth != nil {

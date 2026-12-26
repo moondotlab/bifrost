@@ -82,7 +82,15 @@ type AdminStore interface {
 	RevokeUserAPIKeys(ctx context.Context, userID string) ([]string, error)
 }
 
+// APIKeyInvalidationBus broadcasts API key hash revocations/updates across pods
+// so every instance evicts stale entries from its local L1 cache immediately.
+type APIKeyInvalidationBus interface {
+	PublishAPIKeyInvalidations(ctx context.Context, keyHashes []string) error
+	SubscribeAPIKeyInvalidations(ctx context.Context, onHash func(keyHashHex string)) error
+}
+
 var _ AdminStore = (*RedisQuotaStore)(nil)
+var _ APIKeyInvalidationBus = (*RedisQuotaStore)(nil)
 
 // All per-user keys share the {<userID>} Redis Cluster hash tag so multi-key
 // Lua scripts execute atomically on a single hash slot.
@@ -112,6 +120,10 @@ func userResKey(prefix, userID, reqID string) string {
 
 func apiKeyLookupKey(prefix, keyHashHex string) string {
 	return prefix + ":apikey:" + keyHashHex
+}
+
+func apiKeyInvalidationChannel(prefix string) string {
+	return prefix + ":apikey:inv"
 }
 
 // reserveLuaScript atomically checks RPM, TPM, idempotency, and balance before mutating state.
@@ -653,6 +665,83 @@ func (s *RedisQuotaStore) RevokeUserAPIKeys(ctx context.Context, userID string) 
 		return nil, err
 	}
 	return hashes, nil
+}
+
+// PublishAPIKeyInvalidations broadcasts valid SHA-256 hex key hashes over Redis Pub/Sub
+// so peer instances evict them from their local L1 API key caches immediately.
+func (s *RedisQuotaStore) PublishAPIKeyInvalidations(ctx context.Context, keyHashes []string) error {
+	if len(keyHashes) == 0 {
+		return nil
+	}
+	valid := make([]string, 0, len(keyHashes))
+	for _, h := range keyHashes {
+		if ValidateAPIKeyHash(h) == nil {
+			valid = append(valid, h)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+	return s.client.Publish(opCtx, apiKeyInvalidationChannel(s.prefix), strings.Join(valid, ",")).Err()
+}
+
+// SubscribeAPIKeyInvalidations listens on the Redis Pub/Sub invalidation channel until ctx
+// is cancelled, reconnecting with bounded backoff on transient disconnects.
+func (s *RedisQuotaStore) SubscribeAPIKeyInvalidations(ctx context.Context, onHash func(keyHashHex string)) error {
+	if onHash == nil {
+		return nil
+	}
+	channel := apiKeyInvalidationChannel(s.prefix)
+	backoff := 200 * time.Millisecond
+	const maxBackoff = 2 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		ps := s.client.Subscribe(ctx, channel)
+		if _, err := ps.Receive(ctx); err != nil {
+			_ = ps.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			if backoff < maxBackoff {
+				backoff = min(backoff*2, maxBackoff)
+			}
+			continue
+		}
+
+		backoff = 200 * time.Millisecond
+		ch := ps.Channel()
+		disconnected := false
+		for !disconnected {
+			select {
+			case <-ctx.Done():
+				_ = ps.Close()
+				return nil
+			case msg, ok := <-ch:
+				if !ok {
+					_ = ps.Close()
+					disconnected = true
+					break
+				}
+				for _, part := range strings.Split(msg.Payload, ",") {
+					if ValidateAPIKeyHash(part) == nil {
+						onHash(part)
+					}
+				}
+			}
+		}
+	}
 }
 
 // Close closes the underlying Redis client.
