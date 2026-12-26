@@ -856,3 +856,140 @@ func BenchmarkHTTPTransportPreHookAPIKey(b *testing.B) {
 		}
 	}
 }
+
+func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
+	const rawKey = "sk-ug-valid-key"
+	q := &mockQuotaStore{
+		reserveRes: ReserveResult{Allowed: true},
+		lookupKeys: map[string]*UserIdentity{
+			hashKeyHex(rawKey): {UserID: "ug-u1", Tier: "pro"},
+		},
+	}
+	newPlugin := func(passthrough bool) *UserGatePlugin {
+		cfg := &Config{
+			Enabled: true,
+			Auth: AuthConfig{
+				Mode:                   AuthModeBoth,
+				JWTSecret:              schemas.NewSecretVar("test-secret"),
+				APIKeyPrefix:           "sk-ug-",
+				PassthroughVirtualKeys: passthrough,
+			},
+			Quota: QuotaConfig{
+				DefaultRPM:           schemas.Ptr(int64(60)),
+				DefaultTPM:           schemas.Ptr(int64(100000)),
+				DefaultReserveMicros: schemas.Ptr(int64(50000)),
+				SettleWorkers:        1,
+				SettleQueueCapacity:  16,
+			},
+		}
+		cfg.applyDefaults()
+		auth, err := NewAuthenticator(cfg.Auth, q)
+		require.NoError(t, err)
+		return InitWithDeps(cfg, nil, nil, auth, q, &mockUsageSink{})
+	}
+
+	// Enabled: legacy VK headers pass straight through without touching quota or setting usergate auth flag.
+	p := newPlugin(true)
+	defer func() { _ = p.Cleanup() }()
+	for _, headers := range []map[string]string{
+		{"x-bf-vk": "legacy-vk-value"},
+		{"Authorization": "Bearer sk-bf-abc123"},
+		{"x-api-key": "sk-bf-abc123"},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		resp, err := p.HTTPTransportPreHook(ctx, &schemas.HTTPRequest{
+			Method:  "POST",
+			Path:    "/v1/chat/completions",
+			Headers: headers,
+		})
+		require.NoError(t, err)
+		require.Nil(t, resp)
+		require.Nil(t, ctx.Value(schemas.BifrostContextKeyUserGateAuthenticated))
+		require.Nil(t, ctx.Value(leaseContextKey))
+	}
+	require.Empty(t, q.reserveReqs)
+
+	// Smuggling x-bf-vk alongside a usergate-prefixed key MUST NOT bypass usergate.
+	smuggleCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	smuggleResp, err := p.HTTPTransportPreHook(smuggleCtx, &schemas.HTTPRequest{
+		Method: "POST",
+		Path:   "/v1/chat/completions",
+		Headers: map[string]string{
+			"x-bf-vk":       "sk-bf-smuggled",
+			"Authorization": "Bearer sk-ug-invalid",
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, smuggleResp)
+	require.Equal(t, 401, smuggleResp.StatusCode)
+
+	// Valid sk-ug- key sets BifrostContextKeyUserGateAuthenticated == true.
+	okCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	okResp, err := p.HTTPTransportPreHook(okCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, okResp)
+	require.Equal(t, true, okCtx.Value(schemas.BifrostContextKeyUserGateAuthenticated))
+
+	// Realtime handshake propagates BifrostContextKeyUserGateAuthenticated to turn values.
+	rtCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	rtResp, err := p.HTTPTransportPreHook(rtCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/realtime/calls",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, rtResp)
+	require.Equal(t, true, rtCtx.GetRealtimeTurnValues()[schemas.BifrostContextKeyUserGateAuthenticated])
+
+	// Disabled (default): x-bf-vk is rejected with 401.
+	pStrict := newPlugin(false)
+	defer func() { _ = pStrict.Cleanup() }()
+	strictCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	strictResp, err := pStrict.HTTPTransportPreHook(strictCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"x-bf-vk": "legacy-vk-value"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, strictResp)
+	require.Equal(t, 401, strictResp.StatusCode)
+}
+
+func BenchmarkHTTPTransportPreHook_PassthroughVirtualKey(b *testing.B) {
+	q := &mockQuotaStore{reserveRes: ReserveResult{Allowed: true}}
+	cfg := &Config{
+		Enabled: true,
+		Auth: AuthConfig{
+			Mode:                   AuthModeBoth,
+			JWTSecret:              schemas.NewSecretVar("test-secret"),
+			APIKeyPrefix:           "sk-ug-",
+			PassthroughVirtualKeys: true,
+		},
+	}
+	cfg.applyDefaults()
+	auth, err := NewAuthenticator(cfg.Auth, q)
+	if err != nil {
+		b.Fatal(err)
+	}
+	p := InitWithDeps(cfg, nil, nil, auth, q, &mockUsageSink{})
+	defer func() { _ = p.Cleanup() }()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"x-bf-vk": "sk-bf-legacy"},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.HTTPTransportPreHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

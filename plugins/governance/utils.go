@@ -307,11 +307,24 @@ func (p *GovernancePlugin) pruneMCPIncludeToolsFromContext(ctx *schemas.BifrostC
 // answers only whether a credential was presented, never whether it grants what is being asked
 // for, and it deliberately settles no limits so an admission check cannot double-count usage
 // against the turns that follow.
+func hasUserGateAuth(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	if v, ok := ctx.Value(schemas.BifrostContextKeyUserGateAuthenticated).(bool); ok && v {
+		return true
+	}
+	if v, ok := ctx.TrustedValue(schemas.BifrostContextKeyUserGateAuthenticated).(bool); ok && v {
+		return true
+	}
+	return false
+}
+
 func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	if ctx == nil {
 		return false
 	}
-	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
+	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx) || hasUserGateAuth(ctx)
 }
 
 // PresentedCredentialResolved reports whether the credential the request presented resolved to
@@ -331,7 +344,7 @@ func PresentedCredentialResolved(ctx *schemas.BifrostContext) bool {
 	if ctx == nil {
 		return false
 	}
-	if hasDirectKeyAuth(ctx) {
+	if hasDirectKeyAuth(ctx) || hasUserGateAuth(ctx) {
 		return true
 	}
 	if !presentedGrantBearingCredential(ctx) {

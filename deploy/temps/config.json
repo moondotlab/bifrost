@@ -110,7 +110,7 @@
 	"logs_store": {
 		"enabled": true,
 		"type": "clickhouse",
-		"retention_days": 0,
+		"retention_days": 14,
 		"config": {
 			"host": "env.CLICKHOUSE_HOST",
 			"port": "9000",

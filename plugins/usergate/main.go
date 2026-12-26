@@ -320,6 +320,9 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 	if p.shouldBypass(req.Path) {
 		return nil, nil
 	}
+	if p.cfg.Auth.PassthroughVirtualKeys && p.auth.ShouldPassthroughVirtualKey(req.Headers) {
+		return nil, nil
+	}
 
 	identity, err := p.auth.Authenticate(ctx, req.Headers)
 	if err != nil {
@@ -338,7 +341,9 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 	// isolation without leaking an upgrade-level reservation.
 	if p.isRealtimeSessionHandshake(req) {
 		ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+		ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		ctx.SetValueForRealtimeTurns(realtimeIdentityContextKey, identity)
+		ctx.SetValueForRealtimeTurns(schemas.BifrostContextKeyUserGateAuthenticated, true)
 		return nil, nil
 	}
 
@@ -347,6 +352,7 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		return staticErrorResponse(deny.status, deny.body, retryAfter), nil
 	}
 	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+	ctx.SetValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 	ctx.SetValue(leaseContextKey, lease)
 	return nil, nil
 }
@@ -476,6 +482,7 @@ func (p *UserGatePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bi
 	// Store the turn lease as a turn-local value (never SetValueForRealtimeTurns)
 	// so every turn settles in isolation.
 	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+	ctx.SetTrustedValue(schemas.BifrostContextKeyUserGateAuthenticated, true)
 	ctx.SetValue(leaseContextKey, turnLease)
 	return req, nil, nil
 }
