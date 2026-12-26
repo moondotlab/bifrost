@@ -925,10 +925,9 @@ func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
 	require.NotNil(t, smuggleResp)
 	require.Equal(t, 401, smuggleResp.StatusCode)
 
-	// Valid sk-ug- key sets trusted BifrostContextKeyUserGateAuthenticated == true,
-	// even when BlockRestrictedWrites is already enabled.
+	// Valid sk-ug- key sets BifrostContextKeyUserGateAuthenticated in userValues so
+	// TransportInterceptorMiddleware propagates it onto fasthttp.RequestCtx.
 	okCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	okCtx.BlockRestrictedWrites()
 	okResp, err := p.HTTPTransportPreHook(okCtx, &schemas.HTTPRequest{
 		Method:  "POST",
 		Path:    "/v1/chat/completions",
@@ -936,7 +935,8 @@ func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Nil(t, okResp)
-	require.Equal(t, true, okCtx.TrustedValue(schemas.BifrostContextKeyUserGateAuthenticated))
+	require.Equal(t, true, okCtx.Value(schemas.BifrostContextKeyUserGateAuthenticated))
+	require.Equal(t, true, okCtx.GetUserValues()[schemas.BifrostContextKeyUserGateAuthenticated])
 
 	// Realtime handshake propagates BifrostContextKeyUserGateAuthenticated to turn values.
 	rtCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
