@@ -1236,7 +1236,7 @@ func TransportInterceptorMiddleware(config *lib.Config) schemas.BifrostHTTPMiddl
 			defer schemas.ReleaseHTTPRequest(req)
 			fasthttpToHTTPRequest(ctx, req)
 			// Run plugin interceptors
-			for _, plugin := range plugins {
+			for i, plugin := range plugins {
 				pluginName := plugin.GetName()
 				pluginCtx := bifrostCtx.WithPluginScope(&pluginName)
 				st, sh := startTransportPluginSpan(ctx, pluginName, "transportprehook")
@@ -1244,17 +1244,23 @@ func TransportInterceptorMiddleware(config *lib.Config) schemas.BifrostHTTPMiddl
 				endTransportPluginSpan(st, sh, err)
 				pluginCtx.ReleasePluginScope()
 				if err != nil {
-					// Short-circuit with error — drain plugin logs before returning
+					// Short-circuit with error — drain plugin logs and unwind already-run pre-hooks
 					appendTransportPluginLogs(ctx, bifrostCtx.DrainPluginLogs())
 					ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 					ctx.SetBodyString(err.Error())
+					if i > 0 {
+						_ = runTransportPostHooks(ctx, plugins[:i], bifrostCtx, false)
+					}
 					_ = runTransportResponseHeadersHooks(ctx, plugins, bifrostCtx, req)
 					return
 				}
 				if resp != nil {
-					// Short-circuit with response — drain plugin logs before returning
+					// Short-circuit with response — drain plugin logs and unwind already-run pre-hooks
 					appendTransportPluginLogs(ctx, bifrostCtx.DrainPluginLogs())
 					applyHTTPResponseToCtx(ctx, resp)
+					if i > 0 {
+						_ = runTransportPostHooks(ctx, plugins[:i], bifrostCtx, false)
+					}
 					_ = runTransportResponseHeadersHooks(ctx, plugins, bifrostCtx, req)
 					return
 				}

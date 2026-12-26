@@ -57,6 +57,7 @@ import (
 	"mime/multipart"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
@@ -2980,8 +2981,12 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 	// Get the trace completer function for use in the streaming callback.
 	// Signature is func([]schemas.PluginLogEntry) so the callback never reads from
 	// ctx.UserValue (ctx may be recycled by fasthttp by the time this fires).
-	// Router path has no transport post-hook phase, so we always pass nil.
 	traceCompleter, _ := ctx.UserValue(schemas.BifrostContextKeyTraceCompleter).(func([]schemas.PluginLogEntry))
+
+	// Pre-allocate atomic.Value slot so TransportInterceptorMiddleware can store the
+	// deferred transport post-hook completer for this stream without accessing ctx later.
+	var completerSlot atomic.Value
+	ctx.SetUserValue(schemas.BifrostContextKeyTransportPostHookCompleter, &completerSlot)
 
 	// Read here for the same reason: in headers mode every chunk drops extra_fields.
 	stripExtraFields := lib.ExtraFieldsInHeaders(ctx)
@@ -3072,10 +3077,18 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			// CPU using what the send loop just measured. Before traceCompleter so the
 			// attributes are on the root span when the trace exports.
 			bifrostCtx.StampStreamTransport(time.Duration(transportCPUNs), time.Duration(clientWriteNs))
+			// Run deferred transport post-hooks before completing the trace so plugins
+			// such as usergate settle reservations and emit logs on SDK-compatible streams.
+			var transportLogs []schemas.PluginLogEntry
+			if fn, ok := completerSlot.Load().(func() ([]schemas.PluginLogEntry, error)); ok && fn != nil {
+				lib.RunRecovered("stream transport post-hook completer", func() {
+					transportLogs, _ = fn()
+				})
+			}
 			// Complete the trace after streaming finishes
 			// This ensures all spans (including llm.call) are properly ended before the trace is sent to OTEL
 			if traceCompleter != nil {
-				lib.RunRecovered("stream trace completer", func() { traceCompleter(nil) })
+				lib.RunRecovered("stream trace completer", func() { traceCompleter(transportLogs) })
 			}
 		}()
 		// Registered after the teardown above so it runs first: a panic while converting a
@@ -4236,6 +4249,8 @@ func (g *GenericRouter) handlePassthroughStream(
 
 	// Skip post-hook body materialization — ctx.Response.Body() would buffer the entire stream.
 	ctx.SetUserValue(schemas.BifrostContextKeyDeferTraceCompletion, true)
+	var completerSlot atomic.Value
+	ctx.SetUserValue(schemas.BifrostContextKeyTransportPostHookCompleter, &completerSlot)
 
 	ctx.SetStatusCode(passthroughResp.StatusCode)
 	// Preserve the upstream Content-Type. Passthrough streams aren't always SSE — e.g.
@@ -4301,8 +4316,14 @@ func (g *GenericRouter) handlePassthroughStream(
 				// goroutine could still be mid-send on it panics ("send on closed channel").
 				lib.StopSSEHeartbeat(reader, heartbeatDone, heartbeatExited)
 			}
+			var transportLogs []schemas.PluginLogEntry
+			if fn, ok := completerSlot.Load().(func() ([]schemas.PluginLogEntry, error)); ok && fn != nil {
+				lib.RunRecovered("passthrough stream transport post-hook completer", func() {
+					transportLogs, _ = fn()
+				})
+			}
 			if traceCompleter != nil {
-				lib.RunRecovered("passthrough stream trace completer", func() { traceCompleter(nil) })
+				lib.RunRecovered("passthrough stream trace completer", func() { traceCompleter(transportLogs) })
 			}
 			reader.Done()
 			cancel()

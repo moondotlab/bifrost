@@ -33,7 +33,7 @@ jobs:
 
       - name: Initialize local Go workspace
         run: |
-          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./tests/cmd/seed ./transports
+          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./plugins/usergate ./tests/cmd/seed ./transports
 
       - name: Prepare embedded UI placeholder for Go build
         run: |
@@ -55,6 +55,7 @@ jobs:
           (cd plugins/telemetry && go test -race ./... -count=1)
           (cd plugins/semanticcache && go test -race ./... -count=1)
           (cd plugins/otel && go test -race ./... -count=1)
+          (cd plugins/usergate && go test -race ./... -count=1)
 
       - name: Test transports (-race)
         working-directory: ./transports

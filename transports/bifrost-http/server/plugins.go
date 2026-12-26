@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
+	"github.com/maximhq/bifrost/plugins/usergate"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
@@ -207,6 +208,20 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 	case providerhealth.PluginName:
 		return providerhealth.Init(ctx, pluginConfig, logger)
 
+	case usergate.PluginName:
+		ugConfig := &usergate.Config{}
+		if pluginConfig != nil {
+			var err error
+			ugConfig, err = MarshalPluginConfig[usergate.Config](pluginConfig)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal usergate plugin config: %w", err)
+			}
+			if ugConfig == nil {
+				ugConfig = &usergate.Config{}
+			}
+		}
+		return usergate.Init(ctx, ugConfig, logger, bifrostConfig.ModelCatalog)
+
 	default:
 		return nil, fmt.Errorf("unknown built-in plugin: %s", name)
 	}
@@ -252,7 +267,7 @@ func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
 func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	builtinPlacement := schemas.Ptr(schemas.PluginPlacementBuiltin)
 
-	// 1. Telemetry (always first - tracks everything).
+	// 0. Telemetry (always first - tracks everything).
 	// Default-on: absent PluginConfig entry is treated as enabled, matching pre-#3269 behavior
 	// so upgraders don't silently lose /metrics. Only an explicit Enabled=false disables it.
 	telemetryPluginConfig := s.getPluginConfig(telemetry.PluginName)
@@ -265,7 +280,20 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	} else {
 		s.markPluginDisabled(telemetry.PluginName)
 	}
-	s.Config.SetPluginOrderInfo(telemetry.PluginName, builtinPlacement, schemas.Ptr(1))
+	s.Config.SetPluginOrderInfo(telemetry.PluginName, builtinPlacement, schemas.Ptr(0))
+
+	// 1. UserGate (high-concurrency embedded user governance; default-off).
+	// Runs before prompts/logging/governance/semanticcache so rejected requests
+	// (401/402/429) never enter downstream plugins or provider queues.
+	userGatePluginConfig := s.getPluginConfig(usergate.PluginName)
+	if userGatePluginConfig != nil && userGatePluginConfig.Enabled {
+		s.registerPluginWithStatus(ctx, usergate.PluginName, nil, userGatePluginConfig.Config, false)
+	} else if userGatePluginConfig == nil && usergate.IsEnabledFromEnv() {
+		s.registerPluginWithStatus(ctx, usergate.PluginName, nil, usergate.ConfigFromEnv(), false)
+	} else {
+		s.markPluginDisabled(usergate.PluginName)
+	}
+	s.Config.SetPluginOrderInfo(usergate.PluginName, builtinPlacement, schemas.Ptr(1))
 
 	// 2. Prompts (requires config store for prompt repository; disabled in enterprise)
 	if s.Config.ConfigStore != nil && ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil {

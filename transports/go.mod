@@ -28,6 +28,7 @@ require (
 	github.com/maximhq/bifrost/plugins/routing v1.4.1
 	github.com/maximhq/bifrost/plugins/semanticcache v1.7.9
 	github.com/maximhq/bifrost/plugins/telemetry v1.9.9
+	github.com/maximhq/bifrost/plugins/usergate v0.0.0
 	github.com/pion/ice/v4 v4.4.4
 	github.com/pion/logging v0.2.4
 	github.com/pion/rtcp v1.2.18
@@ -245,3 +246,5 @@ require (
 )
 
 replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1
+
+replace github.com/maximhq/bifrost/plugins/usergate => ../plugins/usergate
