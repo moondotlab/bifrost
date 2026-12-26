@@ -78,6 +78,15 @@ type Authenticator struct {
 	positiveTTL time.Duration
 	negativeTTL time.Duration
 	nowFunc     func() time.Time
+	metrics     *userGateMetrics
+}
+
+// SetMetrics attaches low-cardinality Prometheus counters to this Authenticator.
+// Must be called during initialization before serving concurrent traffic.
+func (a *Authenticator) SetMetrics(m *userGateMetrics) {
+	if a != nil {
+		a.metrics = m
+	}
 }
 
 // NewAuthenticator builds an Authenticator from validated AuthConfig and an optional L2 lookup store.
@@ -206,8 +215,12 @@ func isValidUserID(userID string) bool {
 
 // Authenticate extracts and verifies a credential from HTTP headers.
 func (a *Authenticator) Authenticate(ctx context.Context, headers map[string]string) (*UserIdentity, error) {
+	h := a.metrics.load()
 	token := a.extractToken(headers)
 	if token == "" {
+		if h != nil {
+			h.authNoneUnauthorized.Inc()
+		}
 		return nil, ErrUnauthorized
 	}
 
@@ -219,9 +232,15 @@ func (a *Authenticator) Authenticate(ctx context.Context, headers map[string]str
 	if a.cfg.allowsJWT() && strings.Count(token, ".") == 2 {
 		id, err := a.verifyJWT(token)
 		if err == nil {
+			if h != nil {
+				h.authJWTOK.Inc()
+			}
 			return id, nil
 		}
 		if !a.cfg.allowsAPIKey() {
+			if h != nil {
+				h.authJWTUnauthorized.Inc()
+			}
 			return nil, err
 		}
 		// Fall through in "both" mode so API keys containing two dots still authenticate.
@@ -229,6 +248,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, headers map[string]str
 
 	if a.cfg.allowsAPIKey() {
 		return a.verifyAPIKey(ctx, token)
+	}
+	if h != nil {
+		h.authNoneUnauthorized.Inc()
 	}
 	return nil, ErrUnauthorized
 }
@@ -342,7 +364,11 @@ func (a *Authenticator) verifyJWT(tokenStr string) (*UserIdentity, error) {
 }
 
 func (a *Authenticator) verifyAPIKey(ctx context.Context, rawKey string) (*UserIdentity, error) {
+	h := a.metrics.load()
 	if a.cfg.APIKeyPrefix != "" && !strings.HasPrefix(rawKey, a.cfg.APIKeyPrefix) {
+		if h != nil {
+			h.authAPIKeyUnauthorized.Inc()
+		}
 		return nil, ErrUnauthorized
 	}
 
@@ -350,24 +376,50 @@ func (a *Authenticator) verifyAPIKey(ctx context.Context, rawKey string) (*UserI
 	now := a.nowFunc()
 	if cached, ok := a.apiKeyCache.Get(keySum, now); ok {
 		if !cached.found || cached.identity == nil || cached.identity.Disabled || !isValidUserID(cached.identity.UserID) {
+			if h != nil {
+				h.cacheNegHit.Inc()
+				h.authAPIKeyUnauthorized.Inc()
+			}
 			return nil, ErrUnauthorized
+		}
+		if h != nil {
+			h.cacheHit.Inc()
+			h.authAPIKeyOK.Inc()
 		}
 		return cached.identity, nil
 	}
 
+	if h != nil {
+		h.cacheMiss.Inc()
+	}
 	if a.lookup == nil {
+		if h != nil {
+			h.authAPIKeyUnauthorized.Inc()
+		}
 		return nil, ErrUnauthorized
 	}
 	keyHashHex := hex.EncodeToString(keySum[:])
 	identity, found, err := a.lookup.LookupAPIKey(ctx, keyHashHex)
 	if err != nil {
+		if h != nil {
+			h.cacheL2Error.Inc()
+			h.authAPIKeyError.Inc()
+		}
 		return nil, err
 	}
 	if !found || identity == nil || identity.Disabled || !isValidUserID(identity.UserID) {
+		if h != nil {
+			h.cacheL2Miss.Inc()
+			h.authAPIKeyUnauthorized.Inc()
+		}
 		if a.negativeTTL > 0 {
 			a.apiKeyCache.Set(keySum, cachedAPIKey{found: false}, now.Add(a.negativeTTL))
 		}
 		return nil, ErrUnauthorized
+	}
+	if h != nil {
+		h.cacheL2Hit.Inc()
+		h.authAPIKeyOK.Inc()
 	}
 	if a.positiveTTL > 0 {
 		a.apiKeyCache.Set(keySum, cachedAPIKey{found: true, identity: identity}, now.Add(a.positiveTTL))

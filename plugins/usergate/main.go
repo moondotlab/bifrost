@@ -25,22 +25,64 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
 
-const leaseContextKey schemas.BifrostContextKey = "bf-usergate-lease"
+const (
+	leaseContextKey            schemas.BifrostContextKey = "bf-usergate-lease"
+	realtimeIdentityContextKey schemas.BifrostContextKey = "bf-usergate-rt-identity"
+)
 
 const (
 	settleMaxAttempts = 3
 	settleRetryDelay  = 50 * time.Millisecond
 )
 
+type denySpec struct {
+	status  int
+	errType string
+	errCode string
+	message string
+	body    []byte
+}
+
 // Precomputed static JSON error bodies to avoid fmt.Sprintf allocations when shedding traffic.
 var (
 	errBodyInvalidAPIKey        = []byte(`{"error":{"message":"invalid or missing user credentials","type":"authentication_error","code":"invalid_api_key"}}`)
 	errBodyAuthUnavailable      = []byte(`{"error":{"message":"authentication backend unavailable","type":"server_error","code":"auth_unavailable"}}`)
-	errBodyQuotaUnavailable     = []byte(`{"error":{"message":"quota backend unavailable","type":"server_error","code":"quota_unavailable"}}`)
-	errBodyInsufficientBalance  = []byte(`{"error":{"message":"user balance is insufficient for this request","type":"insufficient_quota","code":"insufficient_balance"}}`)
-	errBodyTPMExceeded          = []byte(`{"error":{"message":"token rate limit exceeded","type":"rate_limit_error","code":"tpm_exceeded"}}`)
-	errBodyRPMExceeded          = []byte(`{"error":{"message":"request rate limit exceeded","type":"rate_limit_error","code":"rpm_exceeded"}}`)
 	staticContentTypeJSONHeader = map[string]string{"Content-Type": "application/json"}
+
+	denyQuotaUnavailable = denySpec{
+		status: 503, errType: "server_error", errCode: "quota_unavailable",
+		message: "quota backend unavailable",
+		body:    []byte(`{"error":{"message":"quota backend unavailable","type":"server_error","code":"quota_unavailable"}}`),
+	}
+	denyInsufficientBalance = denySpec{
+		status: 402, errType: "insufficient_quota", errCode: "insufficient_balance",
+		message: "user balance is insufficient for this request",
+		body:    []byte(`{"error":{"message":"user balance is insufficient for this request","type":"insufficient_quota","code":"insufficient_balance"}}`),
+	}
+	denyTPMExceeded = denySpec{
+		status: 429, errType: "rate_limit_error", errCode: "tpm_exceeded",
+		message: "token rate limit exceeded",
+		body:    []byte(`{"error":{"message":"token rate limit exceeded","type":"rate_limit_error","code":"tpm_exceeded"}}`),
+	}
+	denyRPMExceeded = denySpec{
+		status: 429, errType: "rate_limit_error", errCode: "rpm_exceeded",
+		message: "request rate limit exceeded",
+		body:    []byte(`{"error":{"message":"request rate limit exceeded","type":"rate_limit_error","code":"rpm_exceeded"}}`),
+	}
+
+	defaultWebRTCSessionPaths = map[string]struct{}{
+		"/v1/realtime":                {},
+		"/v1/realtime/calls":          {},
+		"/openai/realtime":            {},
+		"/openai/v1/realtime":         {},
+		"/openai/openai/realtime":     {},
+		"/openai/realtime/calls":      {},
+		"/openai/v1/realtime/calls":   {},
+		"/openai/openai/realtime/calls": {},
+		"/v1/live/sessions":           {},
+		"/openai/live/sessions":       {},
+		"/openai/v1/live/sessions":    {},
+	}
 )
 
 // Compile-time checks that UserGatePlugin implements the required hook interfaces.
@@ -95,7 +137,9 @@ type UserGatePlugin struct {
 	auth           *Authenticator
 	quota          QuotaStore
 	usageSink      UsageSink
-	enforceBalance bool
+	enforceBalance     bool
+	metrics            *userGateMetrics
+	webRTCSessionPaths atomic.Pointer[map[string]struct{}]
 
 	settleCh             chan settleJob
 	settleWG             sync.WaitGroup
@@ -164,6 +208,10 @@ func InitWithDeps(
 	cp := *cfg
 	cp.applyDefaults()
 
+	m := newUserGateMetrics()
+	if auth != nil {
+		auth.SetMetrics(m)
+	}
 	p := &UserGatePlugin{
 		cfg:            &cp,
 		logger:         logger,
@@ -172,6 +220,7 @@ func InitWithDeps(
 		quota:          quota,
 		usageSink:      usageSink,
 		enforceBalance: cp.Quota.shouldEnforceBalance(quota != nil),
+		metrics:        m,
 	}
 	if quota != nil {
 		p.settleCh = make(chan settleJob, cp.Quota.SettleQueueCapacity)
@@ -181,6 +230,21 @@ func InitWithDeps(
 		}
 	}
 	return p
+}
+
+// SetWebRTCSessionPaths replaces the POST paths treated as WebRTC/Live session
+// handshakes (injected from transports/bifrost-http/integrations so paths never drift).
+func (p *UserGatePlugin) SetWebRTCSessionPaths(paths []string) {
+	if p == nil || len(paths) == 0 {
+		return
+	}
+	set := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		if path != "" {
+			set[path] = struct{}{}
+		}
+	}
+	p.webRTCSessionPaths.Store(&set)
 }
 
 // GetName implements schemas.BasePlugin.
@@ -268,15 +332,26 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		return staticErrorResponse(503, errBodyAuthUnavailable, 0), nil
 	}
 
-	// WebSocket upgrades hijack the connection and run HTTPTransportPostHook before any
-	// session turns execute. Still authenticate the caller, but skip upgrade-level balance
-	// pre-reservation so reservations are never refunded before turns run (per-turn WS
-	// metering is handled separately).
-	if isWebSocketUpgrade(req.Headers) {
+	// WebSocket upgrades and WebRTC session handshakes return before any session
+	// turns execute. Authenticate here and opt the compact immutable *UserIdentity
+	// into realtime turn propagation so PreLLMHook/PostLLMHook meter each turn in
+	// isolation without leaking an upgrade-level reservation.
+	if p.isRealtimeSessionHandshake(req) {
 		ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+		ctx.SetValueForRealtimeTurns(realtimeIdentityContextKey, identity)
 		return nil, nil
 	}
 
+	lease, deny, retryAfter := p.reserveForIdentity(ctx, identity, false)
+	if deny != nil {
+		return staticErrorResponse(deny.status, deny.body, retryAfter), nil
+	}
+	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+	ctx.SetValue(leaseContextKey, lease)
+	return nil, nil
+}
+
+func (p *UserGatePlugin) reserveForIdentity(ctx *schemas.BifrostContext, identity *UserIdentity, isRealtime bool) (*requestLease, *denySpec, int) {
 	// Always mint a fresh unforgeable nonce for Redis resKey idempotency; never trust
 	// caller-supplied x-request-id for billing deduplication.
 	leaseID := uuid.NewString()
@@ -310,8 +385,10 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		})
 		if qErr != nil {
 			if !p.cfg.Redis.FailOpen {
-				return staticErrorResponse(503, errBodyQuotaUnavailable, 0), nil
+				p.metrics.incQuotaDecision(isRealtime, quotaDecisionError)
+				return nil, &denyQuotaUnavailable, 0
 			}
+			p.metrics.incQuotaDecision(isRealtime, quotaDecisionFailOpen)
 			if p.logger != nil {
 				p.logger.Warn("usergate: quota reserve failed for user %s (fail-open): %v", identity.UserID, qErr)
 			}
@@ -319,18 +396,26 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		} else if !res.Allowed {
 			switch res.DenyReason {
 			case DenyReasonInsufficientBalance:
-				return staticErrorResponse(402, errBodyInsufficientBalance, 0), nil
+				p.metrics.incQuotaDecision(isRealtime, quotaDecisionInsufficientBalance)
+				return nil, &denyInsufficientBalance, 0
 			case DenyReasonTPMExceeded:
-				return staticErrorResponse(429, errBodyTPMExceeded, res.RetryAfterSeconds), nil
+				p.metrics.incQuotaDecision(isRealtime, quotaDecisionTPMExceeded)
+				return nil, &denyTPMExceeded, res.RetryAfterSeconds
 			default:
-				return staticErrorResponse(429, errBodyRPMExceeded, res.RetryAfterSeconds), nil
+				p.metrics.incQuotaDecision(isRealtime, quotaDecisionRPMExceeded)
+				return nil, &denyRPMExceeded, res.RetryAfterSeconds
 			}
-		} else if enforce && reserveMicros > 0 {
-			reservedApplied = reserveMicros
+		} else {
+			p.metrics.incQuotaDecision(isRealtime, quotaDecisionAllowed)
+			if enforce && reserveMicros > 0 {
+				reservedApplied = reserveMicros
+			}
 		}
+	} else {
+		p.metrics.incQuotaDecision(isRealtime, quotaDecisionAllowed)
 	}
 
-	lease := &requestLease{
+	return &requestLease{
 		userID:         identity.UserID,
 		tier:           identity.Tier,
 		leaseID:        leaseID,
@@ -338,11 +423,8 @@ func (p *UserGatePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *
 		enforceBalance: enforce && reservedApplied > 0,
 		startTime:      now,
 		allowedModels:  identity.AllowedModels,
-		viaTransport:   true,
-	}
-	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
-	ctx.SetValue(leaseContextKey, lease)
-	return nil, nil
+		viaTransport:   !isRealtime,
+	}, nil, 0
 }
 
 // PreRequestHook implements schemas.LLMPlugin (no-op).
@@ -350,39 +432,90 @@ func (*UserGatePlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifr
 	return nil
 }
 
-// PreLLMHook enforces per-user model allowlists before dispatching to any provider.
+// PreLLMHook enforces per-user model allowlists for HTTP requests and performs
+// per-turn allowlist + quota admission for WebSocket/WebRTC/Live/Speech turns.
 func (p *UserGatePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if req == nil {
+		return req, nil, nil
+	}
 	lease, _ := ctx.Value(leaseContextKey).(*requestLease)
-	if lease == nil || req == nil {
+	if lease != nil {
+		_, model, _ := req.GetRequestFields()
+		if !IsModelAllowed(lease.allowedModels, model) {
+			p.metrics.incQuotaDecision(false, quotaDecisionModelDenied)
+			lease.mu.Lock()
+			lease.model = model
+			lease.statusCode = 403
+			lease.errorType = "model_not_allowed"
+			lease.hasLLMOutcome = true
+			lease.mu.Unlock()
+			return nil, modelDeniedShortCircuit(model), nil
+		}
+		return req, nil, nil
+	}
+
+	// Realtime/WS/WebRTC/Live/Speech turn path: identity was propagated from handshake.
+	identity, _ := ctx.Value(realtimeIdentityContextKey).(*UserIdentity)
+	if identity == nil {
+		return req, nil, nil
+	}
+	// Honor core's skip flag (used by GPT Live control sidebands and read-only calls)
+	// so already-admitted sessions stay controllable even when budget/rate limits are hit.
+	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool); skip {
 		return req, nil, nil
 	}
 	_, model, _ := req.GetRequestFields()
-	if !IsModelAllowed(lease.allowedModels, model) {
-		lease.mu.Lock()
-		lease.model = model
-		lease.statusCode = 403
-		lease.errorType = "model_not_allowed"
-		lease.hasLLMOutcome = true
-		lease.mu.Unlock()
-
-		status := 403
-		allowFallbacks := false
-		errType := "permission_error"
-		errCode := "model_not_allowed"
-		return nil, &schemas.LLMPluginShortCircuit{
-			Error: &schemas.BifrostError{
-				IsBifrostError: true,
-				StatusCode:     &status,
-				AllowFallbacks: &allowFallbacks,
-				Error: &schemas.ErrorField{
-					Type:    &errType,
-					Code:    &errCode,
-					Message: fmt.Sprintf("model %q is not allowed for this user", model),
-				},
-			},
-		}, nil
+	if !IsModelAllowed(identity.AllowedModels, model) {
+		p.metrics.incQuotaDecision(true, quotaDecisionModelDenied)
+		return nil, modelDeniedShortCircuit(model), nil
 	}
+	turnLease, deny, _ := p.reserveForIdentity(ctx, identity, true)
+	if deny != nil {
+		return nil, denySpecShortCircuit(deny), nil
+	}
+	// Store the turn lease as a turn-local value (never SetValueForRealtimeTurns)
+	// so every turn settles in isolation.
+	ctx.SetValue(schemas.BifrostContextKeyUserID, identity.UserID)
+	ctx.SetValue(leaseContextKey, turnLease)
 	return req, nil, nil
+}
+
+func modelDeniedShortCircuit(model string) *schemas.LLMPluginShortCircuit {
+	status := 403
+	allowFallbacks := false
+	errType := "permission_error"
+	errCode := "model_not_allowed"
+	return &schemas.LLMPluginShortCircuit{
+		Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     &status,
+			AllowFallbacks: &allowFallbacks,
+			Error: &schemas.ErrorField{
+				Type:    &errType,
+				Code:    &errCode,
+				Message: fmt.Sprintf("model %q is not allowed for this user", model),
+			},
+		},
+	}
+}
+
+func denySpecShortCircuit(d *denySpec) *schemas.LLMPluginShortCircuit {
+	status := d.status
+	allowFallbacks := false
+	errType := d.errType
+	errCode := d.errCode
+	return &schemas.LLMPluginShortCircuit{
+		Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     &status,
+			AllowFallbacks: &allowFallbacks,
+			Error: &schemas.ErrorField{
+				Type:    &errType,
+				Code:    &errCode,
+				Message: d.message,
+			},
+		},
+	}
 }
 
 // PostLLMHook accumulates terminal usage/cost into the request lease.
@@ -545,7 +678,7 @@ func (p *UserGatePlugin) finalizeLease(ctx *schemas.BifrostContext, lease *reque
 		if d := now.Sub(lease.startTime); d > 0 {
 			latencyMs = clampUint32(int(d.Milliseconds()))
 		}
-		p.usageSink.Enqueue(UsageEvent{
+		ok := p.usageSink.Enqueue(UsageEvent{
 			Timestamp:        now.UTC(),
 			RequestID:        eventReqID,
 			UserID:           lease.userID,
@@ -565,6 +698,13 @@ func (p *UserGatePlugin) finalizeLease(ctx *schemas.BifrostContext, lease *reque
 			LatencyMs:        latencyMs,
 			IsStream:         isStream,
 		})
+		if h := p.metrics.load(); h != nil {
+			if ok {
+				h.usageEnqueued.Inc()
+			} else {
+				h.usageDropped.Inc()
+			}
+		}
 	}
 }
 
@@ -573,6 +713,9 @@ func (p *UserGatePlugin) enqueueSettle(req SettleRequest) {
 	if p.settleClosed {
 		p.settleMu.RUnlock()
 		p.droppedSettlements.Add(1)
+		if h := p.metrics.load(); h != nil {
+			h.settleDropped.Inc()
+		}
 		return
 	}
 	select {
@@ -581,6 +724,9 @@ func (p *UserGatePlugin) enqueueSettle(req SettleRequest) {
 	default:
 		p.settleMu.RUnlock()
 		p.droppedSettlements.Add(1)
+		if h := p.metrics.load(); h != nil {
+			h.settleDropped.Inc()
+		}
 		if p.logger != nil {
 			p.logger.Warn("usergate: settlement queue full; dropping settle for req %s user %s", req.RequestID, req.UserID)
 		}
@@ -603,6 +749,9 @@ func (p *UserGatePlugin) runSettleWorker() {
 		}
 		if err != nil {
 			p.failedSettlements.Add(1)
+			if h := p.metrics.load(); h != nil {
+				h.settleFailed.Inc()
+			}
 			if p.logger != nil {
 				p.logger.Warn("usergate: settle failed after %d attempts for lease %s user %s: %v", settleMaxAttempts, job.req.RequestID, job.req.UserID, err)
 			}
@@ -610,9 +759,16 @@ func (p *UserGatePlugin) runSettleWorker() {
 		}
 		if job.req.EnforceBalance && !res.Settled {
 			p.unmatchedSettlements.Add(1)
+			if h := p.metrics.load(); h != nil {
+				h.settleUnmatched.Inc()
+			}
 			if p.logger != nil {
 				p.logger.Warn("usergate: settlement lease %s missing/expired for user %s", job.req.RequestID, job.req.UserID)
 			}
+			continue
+		}
+		if h := p.metrics.load(); h != nil {
+			h.settleOK.Inc()
 		}
 	}
 }
@@ -682,6 +838,25 @@ func (p *UserGatePlugin) shouldBypass(path string) bool {
 		}
 	}
 	return false
+}
+
+func (p *UserGatePlugin) isRealtimeSessionHandshake(req *schemas.HTTPRequest) bool {
+	if req == nil {
+		return false
+	}
+	if isWebSocketUpgrade(req.Headers) {
+		return true
+	}
+	if !strings.EqualFold(req.Method, "POST") {
+		return false
+	}
+	paths := p.webRTCSessionPaths.Load()
+	if paths != nil {
+		_, ok := (*paths)[req.Path]
+		return ok
+	}
+	_, ok := defaultWebRTCSessionPaths[req.Path]
+	return ok
 }
 
 func isWebSocketUpgrade(headers map[string]string) bool {

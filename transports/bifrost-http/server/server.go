@@ -49,6 +49,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
+	"github.com/maximhq/bifrost/plugins/usergate"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -2785,6 +2786,15 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path 
 	// manager while the Bifrost client was still running the previous plugin.
 	if loggerPlugin, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
 		s.WarpHandler.Service().SetLogReader(handlers.NewWarpLogReader(loggerPlugin.GetPluginLogManager()))
+	}
+	// Reloading telemetry creates a fresh Prometheus registry; re-register usergate
+	// metrics so bifrost_usergate_* counters never disappear from /metrics.
+	if telPlugin, ok := plugin.(*telemetry.PrometheusPlugin); ok && telPlugin.GetRegistry() != nil {
+		if ugPlugin, ugErr := lib.FindPluginAs[*usergate.UserGatePlugin](s.Config, usergate.PluginName); ugErr == nil && ugPlugin != nil {
+			if regErr := ugPlugin.RegisterMetrics(telPlugin.GetRegistry()); regErr != nil {
+				logger.Warn("failed to re-register usergate prometheus metrics on telemetry reload: %v", regErr)
+			}
+		}
 	}
 	return nil
 }

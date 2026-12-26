@@ -1,0 +1,163 @@
+# Production Scale Profile: Stateless Multi-Instance Bifrost (100k -> 1M -> 10M users)
+# Architecture:
+#   - Stateless Bifrost pods (O(concurrency) memory; zero O(Users) in-process state)
+#   - Embedded plugins/usergate: JWT / bounded L1-LRU API key auth + Redis Cluster Lua
+#     atomic rate limits & reserve/settle billing + batched ClickHouse usage sink
+#   - External PostgreSQL for control-plane config store only (no high-volume audit logs in PG)
+#   - Low-cardinality Prometheus metrics + graceful stream draining
+#
+# Required Kubernetes Secrets before deploying (do NOT commit secret values):
+#   - bifrost-encryption          (key: key)
+#   - bifrost-config-postgres     (key: password)
+#   - bifrost-usergate-secrets    (keys: BIFROST_USERGATE_JWT_PUBLIC_KEY_PEM,
+#                                        BIFROST_USERGATE_REDIS_PASSWORD,
+#                                        BIFROST_USERGATE_CLICKHOUSE_PASSWORD,
+#                                        BIFROST_KVSTORE_REDIS_PASSWORD)
+#
+# Usage:
+#   helm upgrade --install bifrost ./helm-charts/bifrost \
+#     -f helm-charts/bifrost/values-examples/scale-100k-to-10m.yaml
+
+replicaCount: 4
+
+autoscaling:
+  enabled: true
+  minReplicas: 4
+  maxReplicas: 50
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+    scaleUp:
+      stabilizationWindowSeconds: 30
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 25%
+    maxUnavailable: 0
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+
+resources:
+  requests:
+    cpu: 2000m
+    memory: 2Gi
+  limits:
+    cpu: 4000m
+    memory: 4Gi
+
+terminationGracePeriodSeconds: 90
+lifecycle:
+  preStop:
+    exec:
+      command: ["sh", "-c", "sleep 15"]
+
+startupProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 40
+
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: http
+  initialDelaySeconds: 20
+  periodSeconds: 20
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+# Keep only low-cardinality Prometheus labels; do NOT add user_id/request_id labels.
+extraEnv:
+  GOGC: "200"
+  GOMEMLIMIT: "3600MiB"
+  BIFROST_PRE_SHUTDOWN_DELAY_SECONDS: "15"
+  BIFROST_TELEMETRY_LOW_CARDINALITY: "true"
+  # Shared KVStore (sessions, realtime ephemeral keys) backed by Redis Cluster
+  BIFROST_KVSTORE_REDIS_ADDRS: "redis-cluster-0.redis:6379,redis-cluster-1.redis:6379,redis-cluster-2.redis:6379"
+  BIFROST_KVSTORE_REDIS_CLUSTER: "true"
+  # Embedded high-concurrency user governance plugin (Phase 1 & Phase 2)
+  BIFROST_USERGATE_ENABLED: "true"
+  BIFROST_USERGATE_AUTH_MODE: "both"
+  BIFROST_USERGATE_REDIS_ADDRS: "redis-cluster-0.redis:6379,redis-cluster-1.redis:6379,redis-cluster-2.redis:6379"
+  BIFROST_USERGATE_REDIS_FORCE_CLUSTER: "true"
+  BIFROST_USERGATE_REDIS_KEY_PREFIX: "ug"
+  BIFROST_USERGATE_REDIS_FAIL_OPEN: "false"
+  BIFROST_USERGATE_API_KEY_CACHE_MAX_ENTRIES: "100000"
+  BIFROST_USERGATE_DEFAULT_RPM: "60"
+  BIFROST_USERGATE_DEFAULT_TPM: "100000"
+  BIFROST_USERGATE_DEFAULT_RESERVE_MICROS: "50000"
+  BIFROST_USERGATE_ENFORCE_BALANCE: "true"
+  BIFROST_USERGATE_CLICKHOUSE_ADDRS: "clickhouse:9000"
+  BIFROST_USERGATE_CLICKHOUSE_DATABASE: "default"
+  BIFROST_USERGATE_CLICKHOUSE_TABLE: "user_usage_events"
+  BIFROST_USERGATE_CLICKHOUSE_USERNAME: "bifrost"
+
+envFrom:
+  - secretRef:
+      name: bifrost-usergate-secrets
+
+storage:
+  mode: postgres
+  configStore:
+    enabled: true
+    type: postgres
+  logsStore:
+    enabled: false
+
+postgresql:
+  enabled: false
+  external:
+    enabled: true
+    host: "config-db.example.com"
+    port: 5432
+    user: bifrost
+    database: bifrost
+    sslMode: require
+    existingSecret: "bifrost-config-postgres"
+    passwordKey: "password"
+
+vectorStore:
+  enabled: false
+  type: none
+
+bifrost:
+  encryptionKeySecret:
+    name: "bifrost-encryption"
+    key: "key"
+  client:
+    initialPoolSize: 2000
+    dropExcessRequests: true
+    enableLogging: false
+    maxRequestBodySizeMb: 32
+  providers: {}
+  plugins:
+    telemetry:
+      enabled: true

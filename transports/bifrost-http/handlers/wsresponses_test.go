@@ -624,7 +624,7 @@ func TestResponsesWSKeepsEveryTurnOnTheSessionKey(t *testing.T) {
 
 	const turns = 20
 	for i := 0; i < turns; i++ {
-		h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+		h.handleResponseCreate(session, nil, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
 		msg := awaitTerminalWSMessage(t, relayed)
 		require.Contains(t, msg, `"response.completed"`, "turn %d did not complete: %s", i, msg)
 	}
@@ -652,7 +652,7 @@ func TestResponsesWSHealsUnverifiableEncryptedReasoning(t *testing.T) {
 		`{"type":"reasoning","id":"rs_foreign","summary":[{"type":"summary_text","text":"earlier thought"}],"encrypted_content":"gAAAAforeignciphertext"},` +
 		`{"type":"message","role":"assistant","content":"first answer"},` +
 		`{"type":"message","role":"user","content":"follow up"}]}`
-	h.handleResponseCreate(session, nil, []byte(event))
+	h.handleResponseCreate(session, nil, nil, []byte(event))
 
 	msg := awaitTerminalWSMessage(t, relayed)
 	require.NotContains(t, msg, "invalid_encrypted_content", "the refusal reached the client instead of being healed: %s", msg)
@@ -681,7 +681,7 @@ func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 			return
 		}
 		defer h.sessions.Remove(c)
-		h.eventLoop(c, session, &sessionHeaders{})
+		h.eventLoop(c, session, &sessionHeaders{}, nil)
 	}))
 	defer srv.Close()
 

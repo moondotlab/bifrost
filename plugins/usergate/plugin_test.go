@@ -10,6 +10,9 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +84,7 @@ func (m *mockUsageSink) Close(_ context.Context) error {
 	return nil
 }
 
-func newTestPlugin(t testing.TB, secret string, failOpen bool, q *mockQuotaStore, sink *mockUsageSink) (*UserGatePlugin, string) {
+func newTestPlugin(t testing.TB, secret string, failOpen bool, q *mockQuotaStore, sink UsageSink) (*UserGatePlugin, string) {
 	t.Helper()
 	cfg := &Config{
 		Enabled: true,
@@ -176,9 +179,11 @@ func TestUserGate_APIKeyTransportAndWebSocketUpgrade(t *testing.T) {
 	p := InitWithDeps(cfg, nil, nil, auth, q, sink)
 	defer func() { require.NoError(t, p.Cleanup()) }()
 
-	// Valid WS upgrade authenticates user but skips upgrade-level reservation
+	// Valid WS upgrade authenticates user, opts identity into realtime turns,
+	// and skips upgrade-level reservation.
 	wsCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	resp, err := p.HTTPTransportPreHook(wsCtx, &schemas.HTTPRequest{
+		Method:  "GET",
 		Path:    "/v1/realtime",
 		Headers: map[string]string{"x-api-key": rawKey, "Upgrade": "websocket"},
 	})
@@ -186,6 +191,9 @@ func TestUserGate_APIKeyTransportAndWebSocketUpgrade(t *testing.T) {
 	require.Nil(t, resp)
 	require.Equal(t, "api-u1", wsCtx.Value(schemas.BifrostContextKeyUserID))
 	require.Nil(t, wsCtx.Value(leaseContextKey))
+	rtVals := wsCtx.GetRealtimeTurnValues()
+	require.NotNil(t, rtVals)
+	require.NotNil(t, rtVals[realtimeIdentityContextKey])
 	require.Empty(t, q.reserveReqs)
 
 	// Invalid API key returns 401
@@ -451,6 +459,261 @@ func TestUserGate_GoSDKPathFinalizesInPostLLMHook(t *testing.T) {
 	require.Equal(t, int64(20), q.settleReqs[0].TotalTokens)
 	require.Len(t, sink.events, 1)
 	require.Equal(t, "sdk-u1", sink.events[0].UserID)
+}
+
+func TestUserGate_RealtimeAndWebRTCPerTurnGovernance(t *testing.T) {
+	q := &mockQuotaStore{reserveRes: ReserveResult{Allowed: true}}
+	sink := &mockUsageSink{}
+	p, tok := newTestPlugin(t, "secret", false, q, sink)
+
+	// Unauthenticated WebRTC handshake is still rejected with 401.
+	resp, err := p.HTTPTransportPreHook(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.HTTPRequest{
+		Method: "POST",
+		Path:   "/v1/realtime/calls",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, 401, resp.StatusCode)
+
+	// Authenticated WebRTC handshake propagates identity only (no upgrade reservation/lease).
+	handshakeCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err = p.HTTPTransportPreHook(handshakeCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/realtime/calls",
+		Headers: map[string]string{"Authorization": "Bearer " + tok},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	require.Empty(t, q.reserveReqs)
+
+	snapshot := handshakeCtx.GetRealtimeTurnValues()
+	require.NotNil(t, snapshot)
+	require.Nil(t, snapshot[leaseContextKey], "lease must never be propagated across turns")
+
+	newTurnCtx := func() *schemas.BifrostContext {
+		c := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		for k, v := range snapshot {
+			c.SetValue(k, v)
+		}
+		return c
+	}
+
+	// Turn 1: disallowed model -> 403 short-circuit, zero Reserve/Settle calls.
+	t1Ctx := newTurnCtx()
+	_, sc, err := p.PreLLMHook(t1Ctx, &schemas.BifrostRequest{
+		RequestType: schemas.RealtimeRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "claude-3-opus"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, sc)
+	require.Equal(t, 403, *sc.Error.StatusCode)
+	require.Empty(t, q.reserveReqs)
+
+	// Turn 2: allowed model, quota denied -> 429 short-circuit, zero phantom settle even on PostLLMHook.
+	q.reserveRes = ReserveResult{Allowed: false, DenyReason: DenyReasonRPMExceeded, RetryAfterSeconds: 10}
+	t2Ctx := newTurnCtx()
+	_, sc, err = p.PreLLMHook(t2Ctx, &schemas.BifrostRequest{
+		RequestType: schemas.RealtimeRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "gpt-4o-realtime-preview"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, sc)
+	require.Equal(t, 429, *sc.Error.StatusCode)
+	_, _, err = p.PostLLMHook(t2Ctx, nil, sc.Error)
+	require.NoError(t, err)
+	require.Len(t, q.reserveReqs, 1)
+	require.Empty(t, q.settleReqs)
+
+	// Turn 3: allowed model, succeeds on final chunk -> Reserve once, Settle once, emit 1 UsageEvent.
+	q.reserveRes = ReserveResult{Allowed: true}
+	t3Ctx := newTurnCtx()
+	_, sc, err = p.PreLLMHook(t3Ctx, &schemas.BifrostRequest{
+		RequestType: schemas.RealtimeRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "gpt-4o-realtime-preview"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, sc)
+	t3Ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, err = p.PostLLMHook(t3Ctx, &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 40, CompletionTokens: 60},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            schemas.RealtimeRequest,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o-realtime-preview",
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	// Turn 4: allowed model, upstream failure -> full refund (ActualMicros == 0).
+	t4Ctx := newTurnCtx()
+	_, sc, err = p.PreLLMHook(t4Ctx, &schemas.BifrostRequest{
+		RequestType: schemas.RealtimeRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "gpt-4o-realtime-preview"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, sc)
+	status502 := 502
+	_, _, err = p.PostLLMHook(t4Ctx, nil, &schemas.BifrostError{
+		StatusCode: &status502,
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType:            schemas.RealtimeRequest,
+			Provider:               schemas.OpenAI,
+			OriginalModelRequested: "gpt-4o-realtime-preview",
+		},
+	})
+	require.NoError(t, err)
+
+	// Turn 5: GPT Live control sideband (SkipBudgetAndRateLimits=true) skips Reserve/Settle.
+	t5Ctx := newTurnCtx()
+	t5Ctx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
+	_, sc, err = p.PreLLMHook(t5Ctx, &schemas.BifrostRequest{
+		RequestType: schemas.LiveSidebandRequest,
+	})
+	require.NoError(t, err)
+	require.Nil(t, sc)
+	require.Nil(t, t5Ctx.Value(leaseContextKey))
+
+	// Verify all mounted OpenAI WebRTC/Live handshake POST routes are recognized.
+	for _, path := range []string{
+		"/v1/realtime",
+		"/v1/realtime/calls",
+		"/openai/realtime",
+		"/openai/v1/realtime",
+		"/openai/openai/realtime",
+		"/openai/realtime/calls",
+		"/openai/v1/realtime/calls",
+		"/openai/openai/realtime/calls",
+		"/v1/live/sessions",
+		"/openai/live/sessions",
+		"/openai/v1/live/sessions",
+	} {
+		require.True(t, p.isRealtimeSessionHandshake(&schemas.HTTPRequest{Method: "POST", Path: path}), "expected handshake for %s", path)
+	}
+
+	require.NoError(t, p.Cleanup())
+	require.Len(t, q.reserveReqs, 3)
+	require.Len(t, q.settleReqs, 2)
+	require.NotEqual(t, q.settleReqs[0].RequestID, q.settleReqs[1].RequestID)
+	require.Equal(t, int64(100), q.settleReqs[0].TotalTokens)
+	require.Equal(t, int64(0), q.settleReqs[1].ActualMicros)
+	require.Len(t, sink.events, 2)
+	require.Equal(t, "ok", sink.events[0].Status)
+	require.Equal(t, "error", sink.events[1].Status)
+	require.Equal(t, uint16(502), sink.events[1].StatusCode)
+}
+
+func TestUserGate_CalculateCostMicrosWithModelCatalog(t *testing.T) {
+	inRate := 5e-6  // $5 / 1M input tokens
+	outRate := 15e-6 // $15 / 1M output tokens
+	ds := datasheet.NewTestStore(nil)
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{
+			Model:              "gpt-4o-test",
+			Provider:           string(schemas.OpenAI),
+			Mode:               "chat",
+			InputCostPerToken:  &inRate,
+			OutputCostPerToken: &outRate,
+		},
+	})
+	mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+
+	q := &mockQuotaStore{reserveRes: ReserveResult{Allowed: true}}
+	sink := &mockUsageSink{}
+	cfg := &Config{
+		Enabled: true,
+		Auth:    AuthConfig{Mode: AuthModeJWT, JWTSecret: schemas.NewSecretVar("secret")},
+		Quota: QuotaConfig{
+			DefaultRPM:           schemas.Ptr(int64(60)),
+			DefaultTPM:           schemas.Ptr(int64(100000)),
+			DefaultReserveMicros: schemas.Ptr(int64(50000)),
+			SettleWorkers:        1,
+			SettleQueueCapacity:  16,
+		},
+	}
+	cfg.applyDefaults()
+	auth, err := NewAuthenticator(cfg.Auth, q)
+	require.NoError(t, err)
+	p := InitWithDeps(cfg, nil, mc, auth, q, sink)
+
+	// Normal response: 1000 input ($0.005) + 2000 output ($0.030) = $0.035 = 35_000 micros.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(leaseContextKey, &requestLease{
+		userID:         "u-cost",
+		leaseID:        "l-cost-1",
+		reservedMicros: 50000,
+		enforceBalance: true,
+		startTime:      time.Now(),
+		viaTransport:   false,
+	})
+	_, _, err = p.PostLLMHook(ctx, &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 2000},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            schemas.ChatCompletionRequest,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o-test",
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	// Cancelled/errored stream carrying BilledUsage: 500 input ($0.0025) + 100 output ($0.0015) = $0.004 = 4_000 micros.
+	ctx2 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx2.SetValue(leaseContextKey, &requestLease{
+		userID:         "u-cost",
+		leaseID:        "l-cost-2",
+		reservedMicros: 50000,
+		enforceBalance: true,
+		startTime:      time.Now(),
+		viaTransport:   false,
+	})
+	status499 := 499
+	_, _, err = p.PostLLMHook(ctx2, nil, &schemas.BifrostError{
+		StatusCode: &status499,
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType:            schemas.ChatCompletionStreamRequest,
+			Provider:               schemas.OpenAI,
+			OriginalModelRequested: "gpt-4o-test",
+			BilledUsage:            &schemas.BifrostLLMUsage{PromptTokens: 500, CompletionTokens: 100},
+		},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, p.Cleanup())
+	require.Len(t, q.settleReqs, 2)
+	require.Equal(t, int64(35000), q.settleReqs[0].ActualMicros)
+	require.Equal(t, int64(4000), q.settleReqs[1].ActualMicros)
+	require.Equal(t, int64(35000), sink.events[0].CostMicros)
+	require.Equal(t, int64(4000), sink.events[1].CostMicros)
+}
+
+func BenchmarkPreLLMHookRealtimeTurn(b *testing.B) {
+	q := &mockQuotaStore{reserveRes: ReserveResult{Allowed: true}}
+	p, _ := newTestPlugin(b, "secret", false, q, &mockUsageSink{})
+	defer func() { _ = p.Cleanup() }()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(realtimeIdentityContextKey, &UserIdentity{
+		UserID:        "rt-bench-user",
+		Tier:          "pro",
+		AllowedModels: []string{"gpt-4*"},
+	})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.RealtimeRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Model: "gpt-4o-realtime-preview"},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Clear turn-local lease so every iteration exercises the full realtime admission path.
+		ctx.ClearValue(leaseContextKey)
+		if _, sc, err := p.PreLLMHook(ctx, req); err != nil || sc != nil {
+			b.Fatalf("unexpected error=%v sc=%v", err, sc)
+		}
+	}
 }
 
 func BenchmarkPostLLMHookIntermediateStreamChunk(b *testing.B) {
