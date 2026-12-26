@@ -816,6 +816,10 @@ func (p *UserGatePlugin) Cleanup() error {
 			}
 		}
 
+		if p.auth != nil {
+			p.auth.Close()
+		}
+
 		if p.quota != nil {
 			if err := p.quota.Close(); err != nil && firstErr == nil {
 				firstErr = err
