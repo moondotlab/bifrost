@@ -89,10 +89,26 @@ All keys for a single user share the `{<user_id>}` hash tag:
 | Key | Type | Purpose |
 | --- | --- | --- |
 | `<prefix>:{<user_id>}:bal` | Integer (micro-dollars) | Current spendable balance |
+| `<prefix>:{<user_id>}:spent` | Integer (micro-dollars) | Monotonic cumulative settled spend |
+| `<prefix>:{<user_id>}:keys` | Set of SHA-256 hex hashes | Per-user API key index for listing/revocation |
 | `<prefix>:{<user_id>}:rpm:<bucket>` | Integer (TTL `window+10s`) | Fixed-window request counter |
 | `<prefix>:{<user_id>}:tpm:<bucket>` | Integer (TTL `window+10s`) | Fixed-window actual token counter |
 | `<prefix>:{<user_id>}:res:<lease_nonce>` | Integer (TTL `reservation_ttl_seconds`) | In-flight reservation lease (idempotent settlement) |
-| `<prefix>:apikey:<sha256_hex>` | JSON string | `UserIdentity` record for API key auth |
+| `<prefix>:apikey:<sha256_hex>` | JSON string | `UserIdentity` record for API key auth (includes optional `allowed_relays`, deny-by-default) |
+
+### HTTP Admin API (`/api/usergate/*`)
+
+Guarded by Bifrost's standard `APIMiddleware()` admin authentication. URL-escape `{userId}` when it contains `:` (e.g., `prod%3Aacc%3A123`).
+
+- `GET /api/usergate/users/{userId}/state` — returns `{user_id, balance_micros, spent_micros}`
+- `PUT /api/usergate/users/{userId}/balance` — body `{balance_micros, as_of_spent_micros?}`; atomically deducts any spend settled after `as_of_spent_micros`
+- `POST /api/usergate/users/{userId}/balance/adjust` — body `{delta_micros}`
+- `GET /api/usergate/users/{userId}/api-keys` — lists SHA-256 key hashes for `userId`
+- `DELETE /api/usergate/users/{userId}/api-keys` — revokes all API keys for `userId` (cluster-safe per-key `DEL`) and evicts local L1 cache
+- `POST /api/usergate/api-keys` — body `UserIdentity`; returns `201` with `{key, key_hash, identity}` (plaintext returned once)
+- `GET /api/usergate/api-keys/{keyHash}` — returns `{key_hash, identity}` or `404`
+- `PUT /api/usergate/api-keys/{keyHash}` — body `UserIdentity`; replaces record and evicts local L1 cache
+- `DELETE /api/usergate/api-keys/{keyHash}` — deletes record and evicts local L1 cache
 
 ### Provisioning Examples
 ```bash

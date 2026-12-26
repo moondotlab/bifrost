@@ -3,6 +3,7 @@ package usergate
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -989,6 +990,260 @@ func BenchmarkHTTPTransportPreHook_PassthroughVirtualKey(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := p.HTTPTransportPreHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type mockAdminQuotaStore struct {
+	*mockQuotaStore
+	mu       sync.Mutex
+	balances map[string]int64
+	spent    map[string]int64
+	keys     map[string]*UserIdentity
+}
+
+func newMockAdminQuotaStore() *mockAdminQuotaStore {
+	return &mockAdminQuotaStore{
+		mockQuotaStore: &mockQuotaStore{
+			reserveRes: ReserveResult{Allowed: true},
+			lookupKeys: make(map[string]*UserIdentity),
+		},
+		balances: make(map[string]int64),
+		spent:    make(map[string]int64),
+		keys:     make(map[string]*UserIdentity),
+	}
+}
+
+func (m *mockAdminQuotaStore) LookupAPIKey(_ context.Context, keyHashHex string) (*UserIdentity, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.keys[keyHashHex]
+	return id, ok, nil
+}
+
+func (m *mockAdminQuotaStore) GetUserState(_ context.Context, userID string) (UserState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return UserState{UserID: userID, BalanceMicros: m.balances[userID], SpentMicros: m.spent[userID]}, nil
+}
+
+func (m *mockAdminQuotaStore) SetUserBalance(_ context.Context, userID string, balanceMicros int64, asOf *int64) (UserState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	curSpent := m.spent[userID]
+	target := balanceMicros
+	if asOf != nil && curSpent > *asOf {
+		target -= curSpent - *asOf
+	}
+	m.balances[userID] = target
+	return UserState{UserID: userID, BalanceMicros: target, SpentMicros: curSpent}, nil
+}
+
+func (m *mockAdminQuotaStore) AdjustUserBalance(_ context.Context, userID string, deltaMicros int64) (UserState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.balances[userID] += deltaMicros
+	return UserState{UserID: userID, BalanceMicros: m.balances[userID], SpentMicros: m.spent[userID]}, nil
+}
+
+func (m *mockAdminQuotaStore) PutAPIKey(_ context.Context, keyHashHex string, identity *UserIdentity) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *identity
+	m.keys[keyHashHex] = &cp
+	return nil
+}
+
+func (m *mockAdminQuotaStore) DeleteAPIKey(_ context.Context, keyHashHex string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.keys[keyHashHex]; !ok {
+		return false, nil
+	}
+	delete(m.keys, keyHashHex)
+	return true, nil
+}
+
+func (m *mockAdminQuotaStore) ListUserAPIKeyHashes(_ context.Context, userID string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for h, id := range m.keys {
+		if id.UserID == userID {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockAdminQuotaStore) RevokeUserAPIKeys(_ context.Context, userID string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for h, id := range m.keys {
+		if id.UserID == userID {
+			out = append(out, h)
+			delete(m.keys, h)
+		}
+	}
+	return out, nil
+}
+
+func TestUserGate_RelayPluginAndBilling(t *testing.T) {
+	q := newMockAdminQuotaStore()
+	sink := &mockUsageSink{}
+	enforce := true
+	reserve := int64(50_000)
+	cfg := &Config{
+		Enabled: true,
+		Auth: AuthConfig{
+			Mode:         AuthModeBoth,
+			JWTSecret:    schemas.NewSecretVar("relay-secret"),
+			APIKeyPrefix: "sk-ug-",
+		},
+		Quota: QuotaConfig{
+			EnforceBalance:       &enforce,
+			DefaultReserveMicros: &reserve,
+		},
+	}
+	cfg.applyDefaults()
+	auth, err := NewAuthenticator(cfg.Auth, q)
+	require.NoError(t, err)
+	p := InitWithDeps(cfg, nil, nil, auth, q, sink)
+
+	// Passthrough request (no lease) returns untouched.
+	passCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	relayReq := &schemas.BifrostRelayRequest{RelayName: "deepseek", Method: "POST", Path: "/v1/tools/search"}
+	gotReq, sc, err := p.PreRelayHook(passCtx, relayReq)
+	require.NoError(t, err)
+	require.Nil(t, sc)
+	require.Equal(t, relayReq, gotReq)
+
+	// Create key with deepseek grant only.
+	deepseekKey, deepseekHash, err := p.CreateAPIKey(context.Background(), &UserIdentity{
+		UserID:        "prod:acc:u_relay",
+		Tier:          "pro",
+		AllowedRelays: []string{"deepseek"},
+	})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(deepseekKey, "sk-ug-"))
+	require.NoError(t, ValidateAPIKeyHash(deepseekHash))
+
+	// Denied relay returns 403.
+	denyCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err := p.HTTPTransportPreHook(denyCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/relay/other/v1/search",
+		Headers: map[string]string{"Authorization": "Bearer " + deepseekKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	_, sc, err = p.PreRelayHook(denyCtx, &schemas.BifrostRelayRequest{RelayName: "other"})
+	require.NoError(t, err)
+	require.NotNil(t, sc)
+	require.NotNil(t, sc.Error)
+	require.Equal(t, 403, *sc.Error.StatusCode)
+	require.NoError(t, p.HTTPTransportPostHook(denyCtx, &schemas.HTTPRequest{Path: "/relay/other/v1/search"}, &schemas.HTTPResponse{StatusCode: 403}))
+
+	// Allowed relay settles exact Usage.Cost and emits ClickHouse UsageEvent.
+	okCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err = p.HTTPTransportPreHook(okCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/relay/deepseek/v1/tools/search",
+		Headers: map[string]string{"Authorization": "Bearer " + deepseekKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	gotReq, sc, err = p.PreRelayHook(okCtx, relayReq)
+	require.NoError(t, err)
+	require.Nil(t, sc)
+	require.Equal(t, relayReq, gotReq)
+
+	_, _, err = p.PostRelayHook(okCtx, &schemas.BifrostRelayResponse{
+		RelayName:  "deepseek",
+		StatusCode: 200,
+		Usage: &schemas.RelayUsage{
+			Cost:         0.0125,
+			InputTokens:  120,
+			OutputTokens: 30,
+		},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.HTTPTransportPostHook(okCtx, &schemas.HTTPRequest{Path: "/relay/deepseek/v1/tools/search"}, &schemas.HTTPResponse{StatusCode: 200}))
+
+	// Wildcard relay grant is allowed; empty relay grant is denied.
+	require.True(t, IsRelayAllowed([]string{"*"}, "anything"))
+	require.False(t, IsRelayAllowed(nil, "deepseek"))
+	require.False(t, IsRelayAllowed([]string{}, "deepseek"))
+
+	// Deleting key evicts L1 cache immediately.
+	deleted, err := p.DeleteAPIKey(context.Background(), deepseekHash)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	afterDelCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	unauthResp, err := p.HTTPTransportPreHook(afterDelCtx, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/relay/deepseek/v1/tools/search",
+		Headers: map[string]string{"Authorization": "Bearer " + deepseekKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, unauthResp)
+	require.Equal(t, 401, unauthResp.StatusCode)
+
+	require.NoError(t, p.Cleanup())
+
+	// Verify settlement and UsageEvent captured the exact relay cost (12,500 micros).
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	foundRelaySettle := false
+	for _, s := range q.settleReqs {
+		if s.ActualMicros == 12_500 && s.TotalTokens == 150 {
+			foundRelaySettle = true
+		}
+	}
+	require.True(t, foundRelaySettle, "expected relay settlement of 12500 micros and 150 tokens, got %+v", q.settleReqs)
+
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	foundEvent := false
+	for _, ev := range sink.events {
+		if ev.Provider == "relay" && ev.Model == "deepseek" && ev.CostMicros == 12_500 && ev.Status == "ok" {
+			foundEvent = true
+		}
+	}
+	require.True(t, foundEvent, "expected relay UsageEvent, got %+v", sink.events)
+}
+
+func BenchmarkPreRelayHook_Passthrough(b *testing.B) {
+	p := InitWithDeps(&Config{Enabled: true}, nil, nil, nil, nil, nil)
+	defer func() { _ = p.Cleanup() }()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostRelayRequest{RelayName: "deepseek"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := p.PreRelayHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPreRelayHook_Allowed(b *testing.B) {
+	p := InitWithDeps(&Config{Enabled: true}, nil, nil, nil, nil, nil)
+	defer func() { _ = p.Cleanup() }()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(leaseContextKey, &requestLease{
+		userID:        "prod:acc:u1",
+		allowedRelays: []string{"deepseek"},
+	})
+	req := &schemas.BifrostRelayRequest{RelayName: "deepseek"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := p.PreRelayHook(ctx, req); err != nil {
 			b.Fatal(err)
 		}
 	}

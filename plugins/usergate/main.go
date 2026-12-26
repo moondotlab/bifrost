@@ -10,6 +10,9 @@ package usergate
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -89,6 +92,7 @@ var (
 var (
 	_ schemas.HTTPTransportPlugin    = (*UserGatePlugin)(nil)
 	_ schemas.LLMPlugin              = (*UserGatePlugin)(nil)
+	_ schemas.RelayPlugin            = (*UserGatePlugin)(nil)
 	_ schemas.ConfigMarshallerPlugin = (*UserGatePlugin)(nil)
 )
 
@@ -103,6 +107,7 @@ type requestLease struct {
 	enforceBalance bool
 	startTime      time.Time
 	allowedModels  []string
+	allowedRelays  []string
 	viaTransport   bool
 
 	// settled guarantees at-most-once settlement and usage emission per request.
@@ -429,6 +434,7 @@ func (p *UserGatePlugin) reserveForIdentity(ctx *schemas.BifrostContext, identit
 		enforceBalance: enforce && reservedApplied > 0,
 		startTime:      now,
 		allowedModels:  identity.AllowedModels,
+		allowedRelays:  identity.AllowedRelays,
 		viaTransport:   !isRealtime,
 	}, nil, 0
 }
@@ -621,6 +627,287 @@ func (*UserGatePlugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContex
 // HTTPTransportStreamChunkHook passes streaming chunks through untouched.
 func (*UserGatePlugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
 	return chunk, nil
+}
+
+// PreRelayHook enforces per-user relay grants (deny-by-default) for usergate-authenticated
+// requests. Passthrough requests (no lease) return immediately with zero allocations.
+func (p *UserGatePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schemas.BifrostRelayRequest) (*schemas.BifrostRelayRequest, *schemas.RelayPluginShortCircuit, error) {
+	if req == nil {
+		return req, nil, nil
+	}
+	lease, _ := ctx.Value(leaseContextKey).(*requestLease)
+	if lease == nil {
+		return req, nil, nil
+	}
+	if !IsRelayAllowed(lease.allowedRelays, req.RelayName) {
+		p.metrics.incQuotaDecision(false, quotaDecisionRelayDenied)
+		lease.mu.Lock()
+		lease.hasLLMOutcome = true
+		lease.provider = "relay"
+		lease.model = req.RelayName
+		lease.requestType = string(schemas.RelayRequest)
+		lease.statusCode = 403
+		lease.errorType = "relay_not_allowed"
+		lease.mu.Unlock()
+		return nil, relayDeniedShortCircuit(req.RelayName), nil
+	}
+	return req, nil, nil
+}
+
+func relayDeniedShortCircuit(relayName string) *schemas.RelayPluginShortCircuit {
+	status := 403
+	allowFallbacks := false
+	errType := "permission_error"
+	errCode := "relay_not_allowed"
+	return &schemas.RelayPluginShortCircuit{
+		Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     &status,
+			AllowFallbacks: &allowFallbacks,
+			Error: &schemas.ErrorField{
+				Type:    &errType,
+				Code:    &errCode,
+				Message: fmt.Sprintf("relay %q is not allowed for this user", relayName),
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				ErrorType:   schemas.ErrorTypePolicyAccessDenied,
+				RequestType: schemas.RelayRequest,
+			},
+		},
+	}
+}
+
+// PostRelayHook records relay usage and cost onto the request lease so
+// HTTPTransportPostHook settles Redis balance/spent and emits ClickHouse usage events.
+func (p *UserGatePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.BifrostRelayResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostRelayResponse, *schemas.BifrostError, error) {
+	lease, _ := ctx.Value(leaseContextKey).(*requestLease)
+	if lease == nil {
+		return resp, bifrostErr, nil
+	}
+
+	var costMicros int64
+	var inTok, outTok int
+	var relayName string
+	var streamed bool
+	if resp != nil {
+		relayName = resp.RelayName
+		streamed = resp.Streamed
+		if resp.Usage != nil {
+			inTok = resp.Usage.InputTokens
+			outTok = resp.Usage.OutputTokens
+			if resp.Usage.Cost > 0 && !math.IsNaN(resp.Usage.Cost) && !math.IsInf(resp.Usage.Cost, 0) {
+				costMicros = int64(math.Round(resp.Usage.Cost * float64(microsPerUSD)))
+			}
+		}
+	}
+
+	lease.mu.Lock()
+	lease.hasLLMOutcome = true
+	lease.provider = "relay"
+	if relayName != "" {
+		lease.model = relayName
+	}
+	lease.requestType = string(schemas.RelayRequest)
+	lease.isStream = lease.isStream || streamed
+	lease.inputTokens += clampUint32(inTok)
+	lease.outputTokens += clampUint32(outTok)
+	lease.costMicros += costMicros
+	if bifrostErr != nil {
+		lease.succeeded = false
+		if bifrostErr.StatusCode != nil && *bifrostErr.StatusCode > 0 {
+			lease.statusCode = uint16(*bifrostErr.StatusCode)
+		}
+		if bifrostErr.Error != nil && bifrostErr.Error.Type != nil {
+			lease.errorType = *bifrostErr.Error.Type
+		} else {
+			lease.errorType = "relay_error"
+		}
+	} else if resp != nil {
+		if resp.StatusCode > 0 {
+			lease.statusCode = uint16(resp.StatusCode)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			lease.succeeded = true
+			lease.errorType = ""
+		} else {
+			lease.succeeded = false
+			if lease.errorType == "" {
+				lease.errorType = "relay_error"
+			}
+		}
+	}
+	lease.mu.Unlock()
+
+	return resp, bifrostErr, nil
+}
+
+func (p *UserGatePlugin) adminStore() (AdminStore, error) {
+	if p == nil || p.quota == nil {
+		return nil, ErrAdminStoreUnavailable
+	}
+	store, ok := p.quota.(AdminStore)
+	if !ok {
+		return nil, ErrAdminStoreUnavailable
+	}
+	return store, nil
+}
+
+// GetUserState returns a user's current Redis balance and monotonic spent counter.
+func (p *UserGatePlugin) GetUserState(ctx context.Context, userID string) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return UserState{}, err
+	}
+	return store.GetUserState(ctx, userID)
+}
+
+// SetUserBalance sets a user's spendable balance, optionally subtracting spend after asOfSpentMicros.
+func (p *UserGatePlugin) SetUserBalance(ctx context.Context, userID string, balanceMicros int64, asOfSpentMicros *int64) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return UserState{}, err
+	}
+	return store.SetUserBalance(ctx, userID, balanceMicros, asOfSpentMicros)
+}
+
+// AdjustUserBalance atomically adjusts a user's spendable balance by deltaMicros.
+func (p *UserGatePlugin) AdjustUserBalance(ctx context.Context, userID string, deltaMicros int64) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return UserState{}, err
+	}
+	return store.AdjustUserBalance(ctx, userID, deltaMicros)
+}
+
+// CreateAPIKey generates a random prefixed API key, stores its SHA-256 hash record,
+// and returns the plaintext key once alongside its hex SHA-256 hash.
+func (p *UserGatePlugin) CreateAPIKey(ctx context.Context, identity *UserIdentity) (string, string, error) {
+	if identity == nil {
+		return "", "", ErrInvalidUserID
+	}
+	if err := ValidateUserID(identity.UserID); err != nil {
+		return "", "", err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return "", "", err
+	}
+
+	var randBytes [24]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		return "", "", fmt.Errorf("usergate: generate api key: %w", err)
+	}
+	prefix := "sk-ug-"
+	if p.cfg != nil && p.cfg.Auth.APIKeyPrefix != "" {
+		prefix = p.cfg.Auth.APIKeyPrefix
+	}
+	rawKey := prefix + hex.EncodeToString(randBytes[:])
+	sum := sha256.Sum256([]byte(rawKey))
+	keyHashHex := hex.EncodeToString(sum[:])
+
+	if err := store.PutAPIKey(ctx, keyHashHex, identity); err != nil {
+		return "", "", err
+	}
+	if p.auth != nil {
+		p.auth.InvalidateAPIKeyHash(keyHashHex)
+	}
+	return rawKey, keyHashHex, nil
+}
+
+// PutAPIKey stores or replaces an API key identity by SHA-256 hex hash and evicts the local L1 cache.
+func (p *UserGatePlugin) PutAPIKey(ctx context.Context, keyHashHex string, identity *UserIdentity) error {
+	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
+		return err
+	}
+	if identity == nil {
+		return ErrInvalidUserID
+	}
+	if err := ValidateUserID(identity.UserID); err != nil {
+		return err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return err
+	}
+	if err := store.PutAPIKey(ctx, keyHashHex, identity); err != nil {
+		return err
+	}
+	if p.auth != nil {
+		p.auth.InvalidateAPIKeyHash(keyHashHex)
+	}
+	return nil
+}
+
+// GetAPIKey returns the stored identity for keyHashHex.
+func (p *UserGatePlugin) GetAPIKey(ctx context.Context, keyHashHex string) (*UserIdentity, bool, error) {
+	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
+		return nil, false, err
+	}
+	if p == nil || p.quota == nil {
+		return nil, false, ErrAdminStoreUnavailable
+	}
+	return p.quota.LookupAPIKey(ctx, keyHashHex)
+}
+
+// DeleteAPIKey deletes an API key by SHA-256 hex hash and evicts the local L1 cache.
+func (p *UserGatePlugin) DeleteAPIKey(ctx context.Context, keyHashHex string) (bool, error) {
+	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
+		return false, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return false, err
+	}
+	deleted, err := store.DeleteAPIKey(ctx, keyHashHex)
+	if err != nil {
+		return false, err
+	}
+	if p.auth != nil {
+		p.auth.InvalidateAPIKeyHash(keyHashHex)
+	}
+	return deleted, nil
+}
+
+// ListUserAPIKeyHashes returns the sorted SHA-256 hex hashes associated with userID.
+func (p *UserGatePlugin) ListUserAPIKeyHashes(ctx context.Context, userID string) ([]string, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListUserAPIKeyHashes(ctx, userID)
+}
+
+// RevokeUserAPIKeys revokes all API keys associated with userID and evicts them from the local L1 cache.
+func (p *UserGatePlugin) RevokeUserAPIKeys(ctx context.Context, userID string) ([]string, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	store, err := p.adminStore()
+	if err != nil {
+		return nil, err
+	}
+	hashes, err := store.RevokeUserAPIKeys(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if p.auth != nil {
+		for _, h := range hashes {
+			p.auth.InvalidateAPIKeyHash(h)
+		}
+	}
+	return hashes, nil
 }
 
 func (p *UserGatePlugin) finalizeLease(ctx *schemas.BifrostContext, lease *requestLease, transportStatusCode int) {

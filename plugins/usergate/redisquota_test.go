@@ -37,6 +37,8 @@ func TestRedisClusterHashTagsMatchPerUser(t *testing.T) {
 		userRPMKey(prefix, userID, bucket),
 		userTPMKey(prefix, userID, bucket),
 		userBalKey(prefix, userID),
+		userSpentKey(prefix, userID),
+		userKeysKey(prefix, userID),
 		userResKey(prefix, userID, reqID),
 	}
 	for _, k := range keys {
@@ -243,4 +245,132 @@ func TestRedisQuotaStore_LuaScriptsEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, r5.Allowed)
 	require.Equal(t, DenyReasonInsufficientBalance, r5.DenyReason)
+}
+
+func TestRedisQuotaStore_SpentMicrosAndAdminStore(t *testing.T) {
+	addr, stop := startEphemeralRedis(t)
+	defer stop()
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+
+	cfg := &Config{
+		Auth:  AuthConfig{Mode: AuthModeAPIKey},
+		Redis: RedisConfig{Addrs: []string{addr}, KeyPrefix: "ug"},
+		Quota: QuotaConfig{
+			RateLimitWindowSeconds: 60,
+			ReservationTTLSeconds:  600,
+		},
+	}
+	cfg.applyDefaults()
+	store, err := NewRedisQuotaStore(ctx, cfg.Redis, cfg.Quota)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	userID := "prod:acc:u_admin"
+
+	// Missing keys read as zeros.
+	st, err := store.GetUserState(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, UserState{UserID: userID, BalanceMicros: 0, SpentMicros: 0}, st)
+
+	// Set initial balance and adjust.
+	st, err = store.SetUserBalance(ctx, userID, 200_000, nil)
+	require.NoError(t, err)
+	require.Equal(t, UserState{UserID: userID, BalanceMicros: 200_000, SpentMicros: 0}, st)
+
+	st, err = store.AdjustUserBalance(ctx, userID, 50_000)
+	require.NoError(t, err)
+	require.Equal(t, UserState{UserID: userID, BalanceMicros: 250_000, SpentMicros: 0}, st)
+
+	// Reserve + settle increments spent_micros once, even on duplicate settlement.
+	res, err := store.Reserve(ctx, ReserveRequest{
+		UserID: userID, RequestID: "lease-a", RPMLimit: 100, TPMLimit: 100000,
+		ReserveMicros: 50_000, EnforceBalance: true, Now: now,
+	})
+	require.NoError(t, err)
+	require.True(t, res.Allowed)
+
+	set1, err := store.Settle(ctx, SettleRequest{
+		UserID: userID, RequestID: "lease-a", ActualMicros: 12_345, TotalTokens: 100,
+		EnforceBalance: true, Now: now,
+	})
+	require.NoError(t, err)
+	require.True(t, set1.Settled)
+	require.Equal(t, int64(237_655), set1.NewBalanceMicros)
+
+	// Duplicate settlement is ignored and must not double-increment spent_micros.
+	setDup, err := store.Settle(ctx, SettleRequest{
+		UserID: userID, RequestID: "lease-a", ActualMicros: 12_345, TotalTokens: 0,
+		EnforceBalance: true, Now: now,
+	})
+	require.NoError(t, err)
+	require.False(t, setDup.Settled)
+
+	// Non-enforced settlement still increments monotonic spent_micros.
+	setNoEnf, err := store.Settle(ctx, SettleRequest{
+		UserID: userID, RequestID: "lease-no-enf", ActualMicros: 2_655, TotalTokens: 50,
+		EnforceBalance: false, Now: now,
+	})
+	require.NoError(t, err)
+	require.True(t, setNoEnf.Settled)
+
+	st, err = store.GetUserState(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, int64(237_655), st.BalanceMicros)
+	require.Equal(t, int64(15_000), st.SpentMicros)
+
+	// SetUserBalance with asOfSpentMicros deducts concurrent spend accrued after snapshot.
+	asOf := int64(10_000)
+	st, err = store.SetUserBalance(ctx, userID, 500_000, &asOf)
+	require.NoError(t, err)
+	require.Equal(t, int64(495_000), st.BalanceMicros)
+	require.Equal(t, int64(15_000), st.SpentMicros)
+
+	// API key CRUD + reassignment cleanup + revoke all.
+	h1 := strings.Repeat("a", 64)
+	h2 := strings.Repeat("b", 64)
+	otherUser := "prod:acc:u_other"
+
+	require.NoError(t, store.PutAPIKey(ctx, h1, &UserIdentity{UserID: userID, Tier: "pro", AllowedRelays: []string{"deepseek"}}))
+	require.NoError(t, store.PutAPIKey(ctx, h2, &UserIdentity{UserID: userID, Tier: "pro"}))
+
+	list, err := store.ListUserAPIKeyHashes(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, []string{h1, h2}, list)
+
+	// Reassign h1 to otherUser -> removed from userID index, added to otherUser index.
+	require.NoError(t, store.PutAPIKey(ctx, h1, &UserIdentity{UserID: otherUser, Tier: "team"}))
+	list, err = store.ListUserAPIKeyHashes(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, []string{h2}, list)
+	otherList, err := store.ListUserAPIKeyHashes(ctx, otherUser)
+	require.NoError(t, err)
+	require.Equal(t, []string{h1}, otherList)
+
+	// Revoke all keys for userID clears h2 and its index without touching h1.
+	revoked, err := store.RevokeUserAPIKeys(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, []string{h2}, revoked)
+	_, found, err := store.LookupAPIKey(ctx, h2)
+	require.NoError(t, err)
+	require.False(t, found)
+	_, found, err = store.LookupAPIKey(ctx, h1)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	// DeleteAPIKey removes h1 and detaches it from otherUser index.
+	deleted, err := store.DeleteAPIKey(ctx, h1)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	deleted, err = store.DeleteAPIKey(ctx, h1)
+	require.NoError(t, err)
+	require.False(t, deleted)
+	otherList, err = store.ListUserAPIKeyHashes(ctx, otherUser)
+	require.NoError(t, err)
+	require.Empty(t, otherList)
+
+	// Validation errors.
+	_, err = store.GetUserState(ctx, "bad{user}")
+	require.ErrorIs(t, err, ErrInvalidUserID)
+	require.ErrorIs(t, store.PutAPIKey(ctx, "not-a-hash", &UserIdentity{UserID: userID}), ErrInvalidAPIKeyHash)
 }

@@ -17,6 +17,7 @@ const (
 	quotaDecisionTPMExceeded
 	quotaDecisionInsufficientBalance
 	quotaDecisionModelDenied
+	quotaDecisionRelayDenied
 	quotaDecisionFailOpen
 	quotaDecisionError
 )
@@ -27,6 +28,7 @@ type quotaCounters struct {
 	tpmExceeded     prometheus.Counter
 	insufficientBal prometheus.Counter
 	modelDenied     prometheus.Counter
+	relayDenied     prometheus.Counter
 	failOpen        prometheus.Counter
 	errCount        prometheus.Counter
 }
@@ -38,6 +40,7 @@ func bindQuotaCounters(vec *prometheus.CounterVec, surface string) quotaCounters
 		tpmExceeded:     vec.WithLabelValues(surface, DenyReasonTPMExceeded),
 		insufficientBal: vec.WithLabelValues(surface, DenyReasonInsufficientBalance),
 		modelDenied:     vec.WithLabelValues(surface, "model_denied"),
+		relayDenied:     vec.WithLabelValues(surface, "relay_denied"),
 		failOpen:        vec.WithLabelValues(surface, "fail_open"),
 		errCount:        vec.WithLabelValues(surface, "error"),
 	}
@@ -55,6 +58,8 @@ func (q *quotaCounters) inc(d quotaDecision) {
 		q.insufficientBal.Inc()
 	case quotaDecisionModelDenied:
 		q.modelDenied.Inc()
+	case quotaDecisionRelayDenied:
+		q.relayDenied.Inc()
 	case quotaDecisionFailOpen:
 		q.failOpen.Inc()
 	case quotaDecisionError:

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,26 @@ type QuotaStore interface {
 	Close() error
 }
 
+// UserState holds a user's current spendable balance and monotonic cumulative spend.
+type UserState struct {
+	UserID        string `json:"user_id"`
+	BalanceMicros int64  `json:"balance_micros"`
+	SpentMicros   int64  `json:"spent_micros"`
+}
+
+// AdminStore is an optional extension of QuotaStore for HTTP admin management APIs.
+type AdminStore interface {
+	GetUserState(ctx context.Context, userID string) (UserState, error)
+	SetUserBalance(ctx context.Context, userID string, balanceMicros int64, asOfSpentMicros *int64) (UserState, error)
+	AdjustUserBalance(ctx context.Context, userID string, deltaMicros int64) (UserState, error)
+	PutAPIKey(ctx context.Context, keyHashHex string, identity *UserIdentity) error
+	DeleteAPIKey(ctx context.Context, keyHashHex string) (bool, error)
+	ListUserAPIKeyHashes(ctx context.Context, userID string) ([]string, error)
+	RevokeUserAPIKeys(ctx context.Context, userID string) ([]string, error)
+}
+
+var _ AdminStore = (*RedisQuotaStore)(nil)
+
 // All per-user keys share the {<userID>} Redis Cluster hash tag so multi-key
 // Lua scripts execute atomically on a single hash slot.
 func userRPMKey(prefix, userID string, bucket int64) string {
@@ -75,6 +96,14 @@ func userTPMKey(prefix, userID string, bucket int64) string {
 
 func userBalKey(prefix, userID string) string {
 	return prefix + ":{" + userID + "}:bal"
+}
+
+func userSpentKey(prefix, userID string) string {
+	return prefix + ":{" + userID + "}:spent"
+}
+
+func userKeysKey(prefix, userID string) string {
+	return prefix + ":{" + userID + "}:keys"
 }
 
 func userResKey(prefix, userID, reqID string) string {
@@ -152,11 +181,13 @@ return {1, 0, newBal, newRPM}
 `)
 
 // settleLuaScript atomically records actual TPM usage and idempotently settles
-// the pre-reserved balance lease (refunding unused micros or deducting overages).
+// the pre-reserved balance lease (refunding unused micros or deducting overages),
+// while maintaining the monotonic spent counter on the same hash slot.
 //
 // KEYS[1] = tpmKey
 // KEYS[2] = balKey
 // KEYS[3] = resKey
+// KEYS[4] = spentKey
 // ARGV[1] = actualMicros
 // ARGV[2] = totalTokens
 // ARGV[3] = enforceBalance (1 or 0)
@@ -167,6 +198,7 @@ var settleLuaScript = redis.NewScript(`
 local tpmKey = KEYS[1]
 local balKey = KEYS[2]
 local resKey = KEYS[3]
+local spentKey = KEYS[4]
 
 local actualMicros = tonumber(ARGV[1])
 local totalTokens = tonumber(ARGV[2])
@@ -181,6 +213,9 @@ if totalTokens > 0 then
 end
 
 if enforceBalance ~= 1 then
+	if actualMicros > 0 then
+		redis.call('INCRBY', spentKey, actualMicros)
+	end
 	return {1, 0}
 end
 
@@ -193,7 +228,53 @@ redis.call('DEL', resKey)
 local reserved = tonumber(reservedStr) or 0
 local delta = reserved - actualMicros
 local newBal = redis.call('INCRBY', balKey, delta)
+if actualMicros > 0 then
+	redis.call('INCRBY', spentKey, actualMicros)
+end
 return {1, newBal}
+`)
+
+// setUserBalanceLuaScript atomically sets balanceMicros, optionally deducting any spend
+// recorded after asOfSpentMicros so concurrent settlements are not overwritten.
+//
+// KEYS[1] = balKey
+// KEYS[2] = spentKey
+// ARGV[1] = balanceMicros
+// ARGV[2] = hasAsOf (1 or 0)
+// ARGV[3] = asOfSpentMicros
+//
+// Returns: {newBalanceMicros, currentSpentMicros}
+var setUserBalanceLuaScript = redis.NewScript(`
+local balKey = KEYS[1]
+local spentKey = KEYS[2]
+
+local target = tonumber(ARGV[1])
+local hasAsOf = tonumber(ARGV[2])
+local asOfSpent = tonumber(ARGV[3])
+
+local curSpent = tonumber(redis.call('GET', spentKey) or '0')
+if hasAsOf == 1 and curSpent > asOfSpent then
+	target = target - (curSpent - asOfSpent)
+end
+redis.call('SET', balKey, tostring(target))
+return {target, curSpent}
+`)
+
+// adjustUserBalanceLuaScript atomically increments balanceMicros and reads spentMicros.
+//
+// KEYS[1] = balKey
+// KEYS[2] = spentKey
+// ARGV[1] = deltaMicros
+//
+// Returns: {newBalanceMicros, currentSpentMicros}
+var adjustUserBalanceLuaScript = redis.NewScript(`
+local balKey = KEYS[1]
+local spentKey = KEYS[2]
+local delta = tonumber(ARGV[1])
+
+local newBal = redis.call('INCRBY', balKey, delta)
+local curSpent = tonumber(redis.call('GET', spentKey) or '0')
+return {newBal, curSpent}
 `)
 
 // RedisQuotaStore executes atomic per-user rate limiting and reserve/settle billing
@@ -352,6 +433,7 @@ func (s *RedisQuotaStore) Settle(ctx context.Context, req SettleRequest) (Settle
 		userTPMKey(s.prefix, req.UserID, bucket),
 		userBalKey(s.prefix, req.UserID),
 		userResKey(s.prefix, req.UserID, req.RequestID),
+		userSpentKey(s.prefix, req.UserID),
 	}
 	vals, err := settleLuaScript.Run(opCtx, s.client, keys,
 		req.ActualMicros,
@@ -388,6 +470,189 @@ func (s *RedisQuotaStore) LookupAPIKey(ctx context.Context, keyHashHex string) (
 		return nil, false, fmt.Errorf("usergate: invalid api key record json: %w", err)
 	}
 	return &id, true, nil
+}
+
+// GetUserState reads a user's current balance and monotonic cumulative spend in one RTT.
+func (s *RedisQuotaStore) GetUserState(ctx context.Context, userID string) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.readTimeout)
+	defer cancel()
+
+	vals, err := s.client.MGet(opCtx, userBalKey(s.prefix, userID), userSpentKey(s.prefix, userID)).Result()
+	if err != nil {
+		return UserState{}, err
+	}
+	var bal, spent int64
+	if len(vals) > 0 {
+		bal = toInt64(vals[0])
+	}
+	if len(vals) > 1 {
+		spent = toInt64(vals[1])
+	}
+	return UserState{
+		UserID:        userID,
+		BalanceMicros: bal,
+		SpentMicros:   spent,
+	}, nil
+}
+
+// SetUserBalance sets a user's spendable balance. When asOfSpentMicros is non-nil,
+// any spend settled after that snapshot is deducted atomically so concurrent charges are preserved.
+func (s *RedisQuotaStore) SetUserBalance(ctx context.Context, userID string, balanceMicros int64, asOfSpentMicros *int64) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+
+	hasAsOf := 0
+	var asOf int64
+	if asOfSpentMicros != nil {
+		hasAsOf = 1
+		asOf = *asOfSpentMicros
+	}
+	keys := []string{userBalKey(s.prefix, userID), userSpentKey(s.prefix, userID)}
+	vals, err := setUserBalanceLuaScript.Run(opCtx, s.client, keys, balanceMicros, hasAsOf, asOf).Slice()
+	if err != nil {
+		return UserState{}, err
+	}
+	if len(vals) < 2 {
+		return UserState{}, fmt.Errorf("usergate: unexpected set balance lua response length %d", len(vals))
+	}
+	return UserState{
+		UserID:        userID,
+		BalanceMicros: toInt64(vals[0]),
+		SpentMicros:   toInt64(vals[1]),
+	}, nil
+}
+
+// AdjustUserBalance atomically adds deltaMicros (positive or negative) to a user's balance.
+func (s *RedisQuotaStore) AdjustUserBalance(ctx context.Context, userID string, deltaMicros int64) (UserState, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return UserState{}, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+
+	keys := []string{userBalKey(s.prefix, userID), userSpentKey(s.prefix, userID)}
+	vals, err := adjustUserBalanceLuaScript.Run(opCtx, s.client, keys, deltaMicros).Slice()
+	if err != nil {
+		return UserState{}, err
+	}
+	if len(vals) < 2 {
+		return UserState{}, fmt.Errorf("usergate: unexpected adjust balance lua response length %d", len(vals))
+	}
+	return UserState{
+		UserID:        userID,
+		BalanceMicros: toInt64(vals[0]),
+		SpentMicros:   toInt64(vals[1]),
+	}, nil
+}
+
+// PutAPIKey stores or replaces an API key identity record and updates per-user key indexes.
+func (s *RedisQuotaStore) PutAPIKey(ctx context.Context, keyHashHex string, identity *UserIdentity) error {
+	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
+		return err
+	}
+	if identity == nil {
+		return ErrInvalidUserID
+	}
+	if err := ValidateUserID(identity.UserID); err != nil {
+		return err
+	}
+	raw, err := sonic.Marshal(identity)
+	if err != nil {
+		return fmt.Errorf("usergate: marshal api key identity: %w", err)
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+
+	lookupKey := apiKeyLookupKey(s.prefix, keyHashHex)
+	existing, found, err := s.LookupAPIKey(opCtx, keyHashHex)
+	if err != nil {
+		return err
+	}
+	if found && existing != nil && existing.UserID != "" && existing.UserID != identity.UserID {
+		if err := s.client.SRem(opCtx, userKeysKey(s.prefix, existing.UserID), keyHashHex).Err(); err != nil {
+			return err
+		}
+	}
+	if err := s.client.Set(opCtx, lookupKey, raw, 0).Err(); err != nil {
+		return err
+	}
+	return s.client.SAdd(opCtx, userKeysKey(s.prefix, identity.UserID), keyHashHex).Err()
+}
+
+// DeleteAPIKey removes an API key record and detaches it from its owning user's index.
+func (s *RedisQuotaStore) DeleteAPIKey(ctx context.Context, keyHashHex string) (bool, error) {
+	if err := ValidateAPIKeyHash(keyHashHex); err != nil {
+		return false, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+
+	existing, found, err := s.LookupAPIKey(opCtx, keyHashHex)
+	if err != nil && !errors.Is(err, redis.Nil) {
+		// Still attempt deletion even if the stored JSON is corrupted.
+		if _, delErr := s.client.Del(opCtx, apiKeyLookupKey(s.prefix, keyHashHex)).Result(); delErr != nil {
+			return false, delErr
+		}
+		return true, nil
+	}
+	deleted, err := s.client.Del(opCtx, apiKeyLookupKey(s.prefix, keyHashHex)).Result()
+	if err != nil {
+		return false, err
+	}
+	if found && existing != nil && existing.UserID != "" {
+		if err := s.client.SRem(opCtx, userKeysKey(s.prefix, existing.UserID), keyHashHex).Err(); err != nil {
+			return deleted > 0, err
+		}
+	}
+	return deleted > 0, nil
+}
+
+// ListUserAPIKeyHashes returns the sorted SHA-256 hex hashes indexed under userID.
+func (s *RedisQuotaStore) ListUserAPIKeyHashes(ctx context.Context, userID string) ([]string, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.readTimeout)
+	defer cancel()
+
+	hashes, err := s.client.SMembers(opCtx, userKeysKey(s.prefix, userID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(hashes)
+	return hashes, nil
+}
+
+// RevokeUserAPIKeys deletes every API key indexed under userID one key at a time
+// (cluster-safe across distinct hash slots) and clears the user's key index set.
+func (s *RedisQuotaStore) RevokeUserAPIKeys(ctx context.Context, userID string) ([]string, error) {
+	if err := ValidateUserID(userID); err != nil {
+		return nil, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+
+	hashes, err := s.client.SMembers(opCtx, userKeysKey(s.prefix, userID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(hashes)
+	for _, h := range hashes {
+		if err := s.client.Del(opCtx, apiKeyLookupKey(s.prefix, h)).Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.client.Del(opCtx, userKeysKey(s.prefix, userID)).Err(); err != nil {
+		return nil, err
+	}
+	return hashes, nil
 }
 
 // Close closes the underlying Redis client.
