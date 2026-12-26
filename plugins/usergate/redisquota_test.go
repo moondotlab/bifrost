@@ -374,3 +374,96 @@ func TestRedisQuotaStore_SpentMicrosAndAdminStore(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidUserID)
 	require.ErrorIs(t, store.PutAPIKey(ctx, "not-a-hash", &UserIdentity{UserID: userID}), ErrInvalidAPIKeyHash)
 }
+
+func TestRedisQuotaStore_CrossPodPubSubInvalidation(t *testing.T) {
+	addr, stop := startEphemeralRedis(t)
+	defer stop()
+	ctx := context.Background()
+
+	newPlugin := func() *UserGatePlugin {
+		enforce := false
+		cfg := &Config{
+			Enabled: true,
+			Auth: AuthConfig{
+				Mode:                  AuthModeAPIKey,
+				APIKeyPrefix:          "sk-ug-",
+				APIKeyCacheTTLSeconds:         60,
+				APIKeyNegativeCacheTTLSeconds: 60,
+			},
+			Redis: RedisConfig{Addrs: []string{addr}, KeyPrefix: "ug"},
+			Quota: QuotaConfig{
+				EnforceBalance:         &enforce,
+				RateLimitWindowSeconds: 60,
+				ReservationTTLSeconds:  600,
+			},
+		}
+		cfg.applyDefaults()
+		store, err := NewRedisQuotaStore(ctx, cfg.Redis, cfg.Quota)
+		require.NoError(t, err)
+		auth, err := NewAuthenticator(cfg.Auth, store)
+		require.NoError(t, err)
+		return InitWithDeps(cfg, nil, nil, auth, store, nil)
+	}
+
+	pA := newPlugin()
+	pB := newPlugin()
+	defer func() { _ = pA.Cleanup() }()
+	defer func() { _ = pB.Cleanup() }()
+
+	// Give Pub/Sub subscribers a moment to confirm subscription.
+	time.Sleep(150 * time.Millisecond)
+
+	rawKey, keyHash, err := pA.CreateAPIKey(ctx, &UserIdentity{UserID: "prod:acc:pubsub-u1", Tier: "free"})
+	require.NoError(t, err)
+
+	// Warm L1 cache on pod B.
+	ctxB1 := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	resp, err := pB.HTTPTransportPreHook(ctxB1, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+
+	// Revoke all on pod A -> pod B MUST evict its L1 cache immediately via Redis Pub/Sub.
+	revoked, err := pA.RevokeUserAPIKeys(ctx, "prod:acc:pubsub-u1")
+	require.NoError(t, err)
+	require.Equal(t, []string{keyHash}, revoked)
+
+	require.Eventually(t, func() bool {
+		ctxB2 := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+		r, err := pB.HTTPTransportPreHook(ctxB2, &schemas.HTTPRequest{
+			Method:  "POST",
+			Path:    "/v1/chat/completions",
+			Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+		})
+		return err == nil && r != nil && r.StatusCode == 401
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Re-insert via PutAPIKey on pod A -> pod B drops negative cache via Pub/Sub.
+	require.NoError(t, pA.PutAPIKey(ctx, keyHash, &UserIdentity{UserID: "prod:acc:pubsub-u1", Tier: "free"}))
+	require.Eventually(t, func() bool {
+		ctxB3 := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+		r, err := pB.HTTPTransportPreHook(ctxB3, &schemas.HTTPRequest{
+			Method:  "POST",
+			Path:    "/v1/chat/completions",
+			Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+		})
+		return err == nil && r == nil
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// DeleteAPIKey on pod A -> pod B evicts positive cache via Pub/Sub.
+	deleted, err := pA.DeleteAPIKey(ctx, keyHash)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	require.Eventually(t, func() bool {
+		ctxB4 := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+		r, err := pB.HTTPTransportPreHook(ctxB4, &schemas.HTTPRequest{
+			Method:  "POST",
+			Path:    "/v1/chat/completions",
+			Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+		})
+		return err == nil && r != nil && r.StatusCode == 401
+	}, 2*time.Second, 20*time.Millisecond)
+}

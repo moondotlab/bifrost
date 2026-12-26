@@ -906,6 +906,7 @@ func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, resp)
 		require.Nil(t, ctx.Value(schemas.BifrostContextKeyUserGateAuthenticated))
+		require.Nil(t, ctx.TrustedValue(schemas.BifrostContextKeyUserGateAuthenticated))
 		require.Nil(t, ctx.Value(leaseContextKey))
 	}
 	require.Empty(t, q.reserveReqs)
@@ -924,8 +925,10 @@ func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
 	require.NotNil(t, smuggleResp)
 	require.Equal(t, 401, smuggleResp.StatusCode)
 
-	// Valid sk-ug- key sets BifrostContextKeyUserGateAuthenticated == true.
+	// Valid sk-ug- key sets trusted BifrostContextKeyUserGateAuthenticated == true,
+	// even when BlockRestrictedWrites is already enabled.
 	okCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	okCtx.BlockRestrictedWrites()
 	okResp, err := p.HTTPTransportPreHook(okCtx, &schemas.HTTPRequest{
 		Method:  "POST",
 		Path:    "/v1/chat/completions",
@@ -933,7 +936,7 @@ func TestUserGate_PassthroughVirtualKeys(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Nil(t, okResp)
-	require.Equal(t, true, okCtx.Value(schemas.BifrostContextKeyUserGateAuthenticated))
+	require.Equal(t, true, okCtx.TrustedValue(schemas.BifrostContextKeyUserGateAuthenticated))
 
 	// Realtime handshake propagates BifrostContextKeyUserGateAuthenticated to turn values.
 	rtCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -1247,4 +1250,119 @@ func BenchmarkPreRelayHook_Allowed(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+type mockInvalidationBus struct {
+	*mockAdminQuotaStore
+	mu          sync.Mutex
+	subscribers []func(string)
+	published   []string
+}
+
+func newMockInvalidationBus() *mockInvalidationBus {
+	return &mockInvalidationBus{mockAdminQuotaStore: newMockAdminQuotaStore()}
+}
+
+func (b *mockInvalidationBus) PublishAPIKeyInvalidations(_ context.Context, keyHashes []string) error {
+	b.mu.Lock()
+	subs := append([]func(string){}, b.subscribers...)
+	b.published = append(b.published, keyHashes...)
+	b.mu.Unlock()
+	for _, h := range keyHashes {
+		for _, fn := range subs {
+			fn(h)
+		}
+	}
+	return nil
+}
+
+func (b *mockInvalidationBus) SubscribeAPIKeyInvalidations(ctx context.Context, onHash func(string)) error {
+	b.mu.Lock()
+	b.subscribers = append(b.subscribers, onHash)
+	b.mu.Unlock()
+	<-ctx.Done()
+	return nil
+}
+
+func TestUserGate_CrossInstanceInvalidationBus(t *testing.T) {
+	bus := newMockInvalidationBus()
+	newPeer := func() *UserGatePlugin {
+		cfg := &Config{
+			Enabled: true,
+			Auth: AuthConfig{
+				Mode:                  AuthModeAPIKey,
+				APIKeyPrefix:          "sk-ug-",
+				APIKeyCacheTTLSeconds:         60,
+				APIKeyNegativeCacheTTLSeconds: 60,
+			},
+		}
+		cfg.applyDefaults()
+		auth, err := NewAuthenticator(cfg.Auth, bus)
+		require.NoError(t, err)
+		return InitWithDeps(cfg, nil, nil, auth, bus, nil)
+	}
+	pA := newPeer()
+	pB := newPeer()
+	defer func() { _ = pA.Cleanup() }()
+	defer func() { _ = pB.Cleanup() }()
+
+	// Wait briefly for subscription callbacks to register.
+	require.Eventually(t, func() bool {
+		bus.mu.Lock()
+		defer bus.mu.Unlock()
+		return len(bus.subscribers) == 2
+	}, time.Second, 5*time.Millisecond)
+
+	rawKey, keyHash, err := pA.CreateAPIKey(context.Background(), &UserIdentity{UserID: "prod:acc:bus-u1", Tier: "pro"})
+	require.NoError(t, err)
+
+	// Warm L1 cache on peer B.
+	ctxB1 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err := pB.HTTPTransportPreHook(ctxB1, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+
+	// Revoking on peer A publishes invalidation and evicts peer B's L1 cache immediately.
+	revoked, err := pA.RevokeUserAPIKeys(context.Background(), "prod:acc:bus-u1")
+	require.NoError(t, err)
+	require.Equal(t, []string{keyHash}, revoked)
+
+	ctxB2 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err = pB.HTTPTransportPreHook(ctxB2, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, 401, resp.StatusCode)
+
+	// Re-inserting via PutAPIKey invalidates negative cache on peer B.
+	require.NoError(t, pA.PutAPIKey(context.Background(), keyHash, &UserIdentity{UserID: "prod:acc:bus-u1", Tier: "pro"}))
+	ctxB3 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err = pB.HTTPTransportPreHook(ctxB3, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+
+	// DeleteAPIKey on peer A invalidates positive cache on peer B.
+	deleted, err := pA.DeleteAPIKey(context.Background(), keyHash)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	ctxB4 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, err = pB.HTTPTransportPreHook(ctxB4, &schemas.HTTPRequest{
+		Method:  "POST",
+		Path:    "/v1/chat/completions",
+		Headers: map[string]string{"Authorization": "Bearer " + rawKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, 401, resp.StatusCode)
 }
