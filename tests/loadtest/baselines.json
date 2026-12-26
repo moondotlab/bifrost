@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "description": "Deterministic hot-path allocation and latency baselines for Bifrost 100k-10M user scale gates. Breaching max_allocs or max_bytes fails CI; exceeding warn_ns logs a warning (or fails with --strict-ns).",
+  "suites": [
+    {
+      "name": "plugins/usergate",
+      "dir": "plugins/usergate",
+      "pkg": ".",
+      "benchmarks": {
+        "BenchmarkShardedLRUGetHit": {
+          "max_allocs": 0,
+          "max_bytes": 0,
+          "warn_ns": 100
+        },
+        "BenchmarkAuthenticateAPIKeyL1Hit": {
+          "max_allocs": 0,
+          "max_bytes": 0,
+          "warn_ns": 600
+        },
+        "BenchmarkPostLLMHookIntermediateStreamChunk": {
+          "max_allocs": 0,
+          "max_bytes": 0,
+          "warn_ns": 100
+        },
+        "BenchmarkPostLLMHookTerminal": {
+          "max_allocs": 0,
+          "max_bytes": 0,
+          "warn_ns": 200
+        },
+        "BenchmarkPreLLMHookRealtimeTurn": {
+          "max_allocs": 6,
+          "max_bytes": 1200,
+          "warn_ns": 3000
+        },
+        "BenchmarkHTTPTransportPreHookAPIKey": {
+          "max_allocs": 6,
+          "max_bytes": 1200,
+          "warn_ns": 3000
+        },
+        "BenchmarkAuthenticateJWT": {
+          "max_allocs": 36,
+          "max_bytes": 2500,
+          "warn_ns": 10000
+        },
+        "BenchmarkHTTPTransportPreHookJWT": {
+          "max_allocs": 42,
+          "max_bytes": 3500,
+          "warn_ns": 15000
+        }
+      }
+    },
+    {
+      "name": "plugins/telemetry",
+      "dir": "plugins/telemetry",
+      "pkg": ".",
+      "benchmarks": {
+        "BenchmarkPostLLMHookIntermediateStreamChunk": {
+          "max_allocs": 26,
+          "max_bytes": 2200,
+          "warn_ns": 10000
+        }
+      }
+    },
+    {
+      "name": "framework/streaming",
+      "dir": "framework",
+      "pkg": "./streaming",
+      "benchmarks": {
+        "BenchmarkAccumulatorAddChatChunk": {
+          "max_allocs": 2,
+          "max_bytes": 350,
+          "warn_ns": 1500
+        }
+      }
+    },
+    {
+      "name": "framework/kvstore",
+      "dir": "framework",
+      "pkg": "./kvstore",
+      "benchmarks": {
+        "BenchmarkStoreGetSet": {
+          "max_allocs": 0,
+          "max_bytes": 0,
+          "warn_ns": 500
+        }
+      }
+    }
+  ]
+}

@@ -30,10 +30,11 @@ jobs:
             framework/go.sum
             transports/go.sum
             plugins/*/go.sum
+            tests/loadtest/go.sum
 
       - name: Initialize local Go workspace
         run: |
-          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./plugins/usergate ./tests/cmd/seed ./transports
+          go work init ./cli ./core ./framework ./plugins/compat ./plugins/governance ./plugins/jsonparser ./plugins/logging ./plugins/maxim ./plugins/mocker ./plugins/modelcatalogresolver ./plugins/otel ./plugins/prompts ./plugins/routing ./plugins/semanticcache ./plugins/telemetry ./plugins/usergate ./tests/cmd/seed ./tests/loadtest ./transports
 
       - name: Prepare embedded UI placeholder for Go build
         run: |
@@ -56,6 +57,14 @@ jobs:
           (cd plugins/semanticcache && go test -race ./... -count=1)
           (cd plugins/otel && go test -race ./... -count=1)
           (cd plugins/usergate && go test -race ./... -count=1)
+
+      - name: Test loadtest harness (-race)
+        run: (cd tests/loadtest && go test -race ./... -count=1)
+
+      - name: Run benchmark regression gate
+        run: |
+          python3 tests/loadtest/benchcheck_test.py
+          python3 tests/loadtest/benchcheck.py --benchtime 200ms
 
       - name: Test transports (-race)
         working-directory: ./transports
