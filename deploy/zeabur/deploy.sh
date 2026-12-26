@@ -39,7 +39,8 @@ case "$cmd" in
     echo
     echo "=== Running Bifrost Versions ==="
     for svc in bifrost-1 bifrost-2; do
-      ver="$(k -n "$NAMESPACE" logs "deploy/${svc}" --tail=200 2>/dev/null | grep -m1 -oE 'v[0-9a-f]{7,}' || echo 'unknown')"
+      logs_out="$(k -n "$NAMESPACE" logs "deploy/${svc}" --tail=200 2>/dev/null || true)"
+      ver="$(printf '%s\n' "$logs_out" | grep -m1 -oE 'v[0-9a-f]{7,}' || echo 'unknown')"
       img="$(k -n "$NAMESPACE" get "deploy/${svc}" -o jsonpath='{.spec.template.spec.containers[0].image}')"
       echo "${svc}: image=${img} version=${ver}"
     done
