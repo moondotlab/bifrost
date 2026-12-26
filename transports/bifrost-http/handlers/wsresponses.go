@@ -103,6 +103,9 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 
 // handleUpgrade upgrades the HTTP connection to WebSocket and starts the event loop.
 func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
+	// Snapshot transport middleware values (auth identity, governance, usergate realtime identity)
+	// before upgrading, since fasthttp recycles ctx once the upgrade completes.
+	middlewareValues := snapshotRealtimeMiddlewareValues(ctx)
 	err := h.upgrader.Upgrade(ctx, func(conn *ws.Conn) {
 		defer conn.Close()
 		defer recoverWebSocketSession(conn)
@@ -117,7 +120,7 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		// Capture session headers from the upgrade request for per-event context creation
 		sessionHeaders := captureSessionHeaders(ctx)
 
-		h.eventLoop(conn, session, sessionHeaders)
+		h.eventLoop(conn, session, sessionHeaders, middlewareValues)
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
@@ -155,7 +158,7 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 }
 
 // eventLoop reads events from the client WebSocket and processes them.
-func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, setupHeaders *sessionHeaders) {
+func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, setupHeaders *sessionHeaders, middlewareValues map[any]any) {
 	for {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
@@ -177,7 +180,7 @@ func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, set
 
 		switch schemas.WebSocketEventType(envelope.Type) {
 		case schemas.WSEventResponseCreate:
-			h.handleResponseCreate(session, setupHeaders, message)
+			h.handleResponseCreate(session, setupHeaders, middlewareValues, message)
 		case schemas.WSEventResponseInterrupt:
 			// Read only after its turn ends; OpenAI ignores it too, and an error here fails the client's next turn.
 		default:
@@ -189,7 +192,7 @@ func (h *WSResponsesHandler) eventLoop(conn *ws.Conn, session *bfws.Session, set
 // handleResponseCreate processes a response.create event.
 // Strategy: try native WS upstream for providers that support it, otherwise use HTTP bridge.
 // If native WS upstream fails mid-stream, falls back to HTTP bridge.
-func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHeaders *sessionHeaders, message []byte) {
+func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHeaders *sessionHeaders, middlewareValues map[any]any, message []byte) {
 	var event schemas.WebSocketResponsesEvent
 
 	if err := sonic.Unmarshal(message, &event); err != nil {
@@ -233,6 +236,7 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		writeWSError(session, 500, "server_error", "failed to create request context")
 		return
 	}
+	applyRealtimeMiddlewareValues(bifrostCtx, middlewareValues)
 	if parentRequestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parentRequestID == "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, session.ID())
 	}

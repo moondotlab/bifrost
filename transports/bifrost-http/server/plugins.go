@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/plugins/usergate"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
@@ -220,7 +221,17 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				ugConfig = &usergate.Config{}
 			}
 		}
-		return usergate.Init(ctx, ugConfig, logger, bifrostConfig.ModelCatalog)
+		ugPlugin, err := usergate.Init(ctx, ugConfig, logger, bifrostConfig.ModelCatalog)
+		if err != nil {
+			return nil, err
+		}
+		ugPlugin.SetWebRTCSessionPaths(collectWebRTCSessionPaths())
+		if telPlugin, telErr := lib.FindPluginAs[*telemetry.PrometheusPlugin](bifrostConfig, telemetry.PluginName); telErr == nil && telPlugin != nil && telPlugin.GetRegistry() != nil {
+			if regErr := ugPlugin.RegisterMetrics(telPlugin.GetRegistry()); regErr != nil {
+				logger.Warn("failed to register usergate prometheus metrics: %v", regErr)
+			}
+		}
+		return ugPlugin, nil
 
 	default:
 		return nil, fmt.Errorf("unknown built-in plugin: %s", name)
@@ -261,6 +272,20 @@ func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
 		}
 	}
 	return nil
+}
+
+// collectWebRTCSessionPaths gathers every POST WebRTC/Live handshake path mounted by
+// WebRTCRealtimeHandler and WebRTCLiveHandler so usergate never drifts from integrations.
+func collectWebRTCSessionPaths() []string {
+	paths := []string{
+		"/v1/realtime",
+		"/v1/realtime/calls",
+		"/v1/live/sessions",
+	}
+	paths = append(paths, integrations.OpenAIRealtimePaths("/openai")...)
+	paths = append(paths, integrations.OpenAIRealtimeWebRTCCallsPaths("/openai")...)
+	paths = append(paths, integrations.OpenAILivePaths("/openai")...)
+	return paths
 }
 
 // loadBuiltinPlugins loads required built-in plugins in specific order
