@@ -595,9 +595,19 @@ func TestUserGate_RealtimeAndWebRTCPerTurnGovernance(t *testing.T) {
 	require.NoError(t, p.Cleanup())
 	require.Len(t, q.reserveReqs, 3)
 	require.Len(t, q.settleReqs, 2)
-	require.NotEqual(t, q.settleReqs[0].RequestID, q.settleReqs[1].RequestID)
-	require.Equal(t, int64(100), q.settleReqs[0].TotalTokens)
-	require.Equal(t, int64(0), q.settleReqs[1].ActualMicros)
+	turn3ID := q.reserveReqs[1].RequestID
+	turn4ID := q.reserveReqs[2].RequestID
+	require.NotEqual(t, turn3ID, turn4ID)
+	settleByReq := make(map[string]SettleRequest, len(q.settleReqs))
+	for _, s := range q.settleReqs {
+		settleByReq[s.RequestID] = s
+	}
+	turn3Settle, ok := settleByReq[turn3ID]
+	require.True(t, ok, "missing settlement for turn 3")
+	turn4Settle, ok := settleByReq[turn4ID]
+	require.True(t, ok, "missing settlement for turn 4")
+	require.Equal(t, int64(100), turn3Settle.TotalTokens)
+	require.Equal(t, int64(0), turn4Settle.ActualMicros)
 	require.Len(t, sink.events, 2)
 	require.Equal(t, "ok", sink.events[0].Status)
 	require.Equal(t, "error", sink.events[1].Status)
@@ -683,8 +693,16 @@ func TestUserGate_CalculateCostMicrosWithModelCatalog(t *testing.T) {
 
 	require.NoError(t, p.Cleanup())
 	require.Len(t, q.settleReqs, 2)
-	require.Equal(t, int64(35000), q.settleReqs[0].ActualMicros)
-	require.Equal(t, int64(4000), q.settleReqs[1].ActualMicros)
+	settleByReq := make(map[string]SettleRequest, len(q.settleReqs))
+	for _, s := range q.settleReqs {
+		settleByReq[s.RequestID] = s
+	}
+	cost1, ok := settleByReq["l-cost-1"]
+	require.True(t, ok, "missing settlement for l-cost-1")
+	cost2, ok := settleByReq["l-cost-2"]
+	require.True(t, ok, "missing settlement for l-cost-2")
+	require.Equal(t, int64(35000), cost1.ActualMicros)
+	require.Equal(t, int64(4000), cost2.ActualMicros)
 	require.Equal(t, int64(35000), sink.events[0].CostMicros)
 	require.Equal(t, int64(4000), sink.events[1].CostMicros)
 }
