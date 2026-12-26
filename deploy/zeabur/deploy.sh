@@ -16,9 +16,9 @@ usage() {
 Usage: $(basename "$0") <command>
 
 Commands:
-  status                    Show bifrost deployments, pods, Keel status, and running versions
-  diff                      Show kubectl diff for bifrost-2, bifrost-1, and clickhouse-config
-  apply                     Canary-apply bifrost-2, wait for rollout, then apply bifrost-1
+  status                    Show deployments, pods, LB endpoints, PDB, Keel status, and running versions
+  diff                      Show kubectl diff for all managed manifests
+  apply                     Apply redis/routing and canary-apply bifrost-2 then bifrost-1
   rollback <bifrost-1|bifrost-2>
                             Roll back a deployment to its previous revision
   pin <short-sha>           Pin bifrost-1 and bifrost-2 to ${IMAGE_REPO}:<short-sha>
@@ -34,20 +34,24 @@ case "$cmd" in
     echo "=== Bifrost Pods ==="
     k -n "$NAMESPACE" get pods -o wide
     echo
+    echo "=== Shared Service Endpoints & PDB ==="
+    k -n "$NAMESPACE" get endpointslices -l kubernetes.io/service-name=bifrost -o wide
+    k -n "$NAMESPACE" get pdb,ingress
+    echo
     echo "=== Keel Status ==="
     k -n keel get deploy,pods -o wide
     echo
     echo "=== Running Bifrost Versions ==="
     for svc in bifrost-1 bifrost-2; do
-      logs_out="$(k -n "$NAMESPACE" logs "deploy/${svc}" --tail=200 2>/dev/null || true)"
-      ver="$(printf '%s\n' "$logs_out" | grep -m1 -oE 'v[0-9a-f]{7,}' || echo 'unknown')"
+      logs_out="$(k -n "$NAMESPACE" logs "deploy/${svc}" 2>/dev/null || true)"
+      ver="$(printf '%s\n' "$logs_out" | awk '/v[0-9a-f]{7,}/ { match($0, /v[0-9a-f]{7,}/); print substr($0, RSTART, RLENGTH); found=1; exit } END { if (!found) print "unknown" }')"
       img="$(k -n "$NAMESPACE" get "deploy/${svc}" -o jsonpath='{.spec.template.spec.containers[0].image}')"
       echo "${svc}: image=${img} version=${ver}"
     done
     ;;
   diff)
     rc=0
-    for f in bifrost-2.yaml bifrost-1.yaml clickhouse-config.yaml; do
+    for f in redis.yaml bifrost-2.yaml bifrost-1.yaml routing.yaml clickhouse-config.yaml; do
       echo "=== diff ${f} ==="
       k diff -f "${SCRIPT_DIR}/${f}" || {
         status=$?
@@ -61,6 +65,10 @@ case "$cmd" in
     exit "$rc"
     ;;
   apply)
+    echo "=== Applying redis.yaml ==="
+    k apply -f "${SCRIPT_DIR}/redis.yaml"
+    k -n "$NAMESPACE" rollout status deployment/redis --timeout=3m
+    echo
     echo "=== Canary applying bifrost-2 ==="
     k apply -f "${SCRIPT_DIR}/bifrost-2.yaml"
     k -n "$NAMESPACE" rollout status deployment/bifrost-2 --timeout=3m
@@ -68,6 +76,9 @@ case "$cmd" in
     echo "=== Applying bifrost-1 ==="
     k apply -f "${SCRIPT_DIR}/bifrost-1.yaml"
     k -n "$NAMESPACE" rollout status deployment/bifrost-1 --timeout=3m
+    echo
+    echo "=== Applying routing.yaml ==="
+    k apply -f "${SCRIPT_DIR}/routing.yaml"
     ;;
   rollback)
     target="${2:-}"

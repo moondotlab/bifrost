@@ -16,18 +16,55 @@ git push dev
 
 No public TCP 6443 exposure and no cluster credentials in GitHub Secrets are required.
 
+### Multi-Instance HA & Shared State
+
+- **Shared load-balanced ingress**: `bifrost-1.nextsociable.com` routes to `service/bifrost` (selector `app.kubernetes.io/component: gateway`), load-balancing traffic across both `bifrost-1` (`157.180.107.71`) and `bifrost-2` (`37.27.127.96`).
+  - `bifrost-2.nextsociable.com` continues pointing directly to `service/bifrost-2` for single-pod canary/debug checks.
+  - `PodDisruptionBudget/bifrost` enforces `minAvailable: 1` across the gateway pods.
+- **Dedicated Redis** (`redis.bifrost.svc:6379`, password from `secret/redis-secret` key `REDIS_PASSWORD`):
+  - Runs with AOF persistence (`10Gi` `local-path` PVC), `maxmemory 1536mb`, `volatile-lru`, and soft anti-affinity against `postgres`.
+  - Powers shared KVStore immediately via `BIFROST_KVSTORE_REDIS_ADDRS=redis.bifrost.svc:6379` (`BIFROST_KVSTORE_REDIS_PREFIX=bifrost:kv:`).
+- **Graceful draining & split probes**:
+  - `startupProbe` and `readinessProbe` target `/readyz`; `livenessProbe` targets `/livez` (zero external I/O).
+  - `preStop: sleep 15` + `BIFROST_PRE_SHUTDOWN_DELAY_SECONDS=15` + `terminationGracePeriodSeconds: 90` let Traefik/Endpoints drain traffic before closing the listener.
+- **Runtime tuning**: `GOGC=200`, `GOMEMLIMIT=3600MiB`, `BIFROST_TELEMETRY_LOW_CARDINALITY=true`, CPU limit `4` (`GOMAXPROCS=4`), memory limit `4Gi`.
+
 ### Configuration Source of Truth
 
-- `deploy/temps/config.json` is baked into the image at `/etc/bifrost/config.json`.
-- At container startup, `/entrypoint-temps.sh` copies `/etc/bifrost/config.json` to `/app/data/config.json` and replaces `https://dwoqmoxxxx.zeabur.app` with the instance's `BIFROST_URL` (`https://bifrost-1.nextsociable.com` or `https://bifrost-2.nextsociable.com`, sourced from `secret/bifrost-{1,2}-env`).
-- Because the redundant `init-data` initContainer has been removed, the existing `secret/bifrost-1-config` and `secret/bifrost-2-config` Secrets are no longer mounted by Pods. Keep them as backups until verified, then remove manually if desired.
+- Provider configs, virtual keys, and governance state are managed via the Bifrost UI and persisted in PostgreSQL.
+- `deploy/temps/config.json` is baked into the image at `/etc/bifrost/config.json`. At startup, `/entrypoint-temps.sh` copies it to `/app/data/config.json` and substitutes `BIFROST_URL` (`https://bifrost-1.nextsociable.com` or `https://bifrost-2.nextsociable.com`, sourced from `secret/bifrost-{1,2}-env`).
+- Legacy `secret/bifrost-1-config` and `secret/bifrost-2-config` are no longer used and have been removed.
+
+### Enabling `plugins/usergate` Later
+
+`BIFROST_USERGATE_ENABLED` is intentionally left **off** while live callers authenticate with `x-bf-vk` Virtual Keys (`usergate` enforces JWT or `sk-ug-` API keys on non-bypass paths and rejects legacy keys with `401`). Once callers are migrated, add the following env vars to `bifrost-{1,2}.yaml` (and a JWT public key Secret if using JWT):
+
+```yaml
+- name: BIFROST_USERGATE_ENABLED
+  value: "true"
+- name: BIFROST_USERGATE_AUTH_MODE
+  value: "both"
+- name: BIFROST_USERGATE_REDIS_ADDRS
+  value: "redis.bifrost.svc:6379"
+- name: BIFROST_USERGATE_REDIS_KEY_PREFIX
+  value: "ug"
+- name: BIFROST_USERGATE_REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: redis-secret
+      key: REDIS_PASSWORD
+- name: BIFROST_USERGATE_CLICKHOUSE_ADDRS
+  value: "clickhouse.bifrost.svc:9000"
+```
 
 ## Files
 
-- `keel.yaml` — Official Zeabur Catalog `keel` component (`v1.2.3`) installed as a K3s `HelmChart` under `kube-system` with `app.kubernetes.io/managed-by: zeabur`.
-- `bifrost-2.yaml` / `bifrost-1.yaml` — Hardened Deployments with `resources` limits (`cpu: 4`, `memory: 4Gi` -> `GOMAXPROCS=4`), `startupProbe`, `podAntiAffinity` across cluster nodes, `fsGroup: 1000`, and Keel auto-deploy annotations.
-- `clickhouse-config.yaml` — `clickhouse-config` ConfigMap with dual-stack wildcard listen (`::` only) to avoid `Address already in use` warnings on startup.
-- `deploy.sh` — Local helper script for `status`, `diff`, `apply` (canary `bifrost-2` then `bifrost-1`), `rollback`, and emergency `pin`.
+- `keel.yaml` — Official Zeabur Catalog `keel` component (`v1.2.3`) installed as a K3s `HelmChart` under `kube-system`.
+- `redis.yaml` — Dedicated `redis:7-alpine` Deployment, `10Gi` PVC, and ClusterIP Service in `bifrost` (requires `secret/redis-secret` with key `REDIS_PASSWORD`).
+- `bifrost-2.yaml` / `bifrost-1.yaml` — Hardened gateway Deployments with Redis KVStore, split probes, graceful drain, `podAntiAffinity`, and Keel auto-deploy annotations.
+- `routing.yaml` — Shared `service/bifrost`, load-balanced `ingress/bifrost-1`, and `PodDisruptionBudget/bifrost`.
+- `clickhouse-config.yaml` — `clickhouse-config` ConfigMap with dual-stack wildcard listen (`::` only).
+- `deploy.sh` — Local helper script for `status`, `diff`, `apply`, `rollback`, and emergency `pin`.
 
 ## Local Usage
 
