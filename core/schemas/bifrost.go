@@ -699,6 +699,9 @@ const (
 	// Deprecated: use ctx.Grant().Identity().User().Email instead, with the same checks and the same
 	// caveat as BifrostContextKeyUserID.
 	BifrostContextKeyUserEmail BifrostContextKey = "bifrost-user-email"
+
+	// bool (true when the built-in usergate plugin has authenticated the request - DO NOT SET THIS MANUALLY)
+	BifrostContextKeyUserGateAuthenticated BifrostContextKey = "bifrost-usergate-authenticated"
 )
 
 // Headers a request uses to name the project it asks to be scoped by. The id takes precedence over

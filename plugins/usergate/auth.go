@@ -296,6 +296,52 @@ func parseCredentialHeader(raw string, isAuth bool) string {
 	return trimmed
 }
 
+const legacyVirtualKeyPrefix = "sk-bf-"
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// ShouldPassthroughVirtualKey reports whether an HTTP request carries a legacy
+// Bifrost virtual key (x-bf-vk or sk-bf-*) and no usergate API key prefix, so
+// dual-mode deployments can delegate legacy callers to the governance plugin.
+func (a *Authenticator) ShouldPassthroughVirtualKey(headers map[string]string) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	// Never let a usergate-prefixed API key bypass usergate by smuggling x-bf-vk.
+	if a.cfg.APIKeyPrefix != "" {
+		if tok := a.extractToken(headers); hasPrefixFold(tok, a.cfg.APIKeyPrefix) {
+			return false
+		}
+	}
+	for k, v := range headers {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
+		}
+		switch {
+		case strings.EqualFold(k, "x-bf-vk"):
+			return true
+		case strings.EqualFold(k, "Authorization"):
+			if hasPrefixFold(trimmed, "bearer ") {
+				tok := strings.TrimSpace(trimmed[7:])
+				if hasPrefixFold(tok, legacyVirtualKeyPrefix) {
+					return true
+				}
+			}
+		case strings.EqualFold(k, "x-api-key"),
+			strings.EqualFold(k, "x-goog-api-key"),
+			strings.EqualFold(k, "api-key"),
+			strings.EqualFold(k, "xi-api-key"):
+			if hasPrefixFold(trimmed, legacyVirtualKeyPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Authenticator) keyFunc(t *jwt.Token) (any, error) {
 	switch t.Method.(type) {
 	case *jwt.SigningMethodHMAC:

@@ -658,6 +658,26 @@ func TestReservedKey_SkipProviderCheckIsProtected(t *testing.T) {
 	}
 }
 
+func TestReservedKey_UserGateAuthenticatedIsProtected(t *testing.T) {
+	if !isReservedKey(BifrostContextKeyUserGateAuthenticated) {
+		t.Fatal("BifrostContextKeyUserGateAuthenticated must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+
+	ctx.BlockRestrictedWrites()
+	ctx.SetValue(BifrostContextKeyUserGateAuthenticated, true)
+	if v := ctx.Value(BifrostContextKeyUserGateAuthenticated); v != nil {
+		t.Fatalf("untrusted write set BifrostContextKeyUserGateAuthenticated: got %v, want nil", v)
+	}
+
+	ctx.SetTrustedValue(BifrostContextKeyUserGateAuthenticated, true)
+	if v := ctx.TrustedValue(BifrostContextKeyUserGateAuthenticated); v != true {
+		t.Fatalf("trusted write did not persist BifrostContextKeyUserGateAuthenticated: got %v, want true", v)
+	}
+}
+
 // TestReservedKey_AuthCredentialIsProtected pins BifrostContextKeyAuthCredential as reserved.
 // Delegated token exchange trusts it to say which credential authenticated the request, so a
 // restricted (plugin) write must not be able to replace it.

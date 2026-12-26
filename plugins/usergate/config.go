@@ -83,6 +83,7 @@ type AuthConfig struct {
 	APIKeyCacheTTLSeconds         int                `json:"api_key_cache_ttl_seconds,omitempty"`
 	APIKeyNegativeCacheTTLSeconds int                `json:"api_key_negative_cache_ttl_seconds,omitempty"`
 	APIKeyPrefix                  string             `json:"api_key_prefix,omitempty"`
+	PassthroughVirtualKeys        bool               `json:"passthrough_virtual_keys,omitempty"`
 }
 
 func (a AuthConfig) allowsJWT() bool {
@@ -182,7 +183,8 @@ func ConfigFromEnv() *Config {
 	cfg := &Config{
 		Enabled: IsEnabledFromEnv(),
 		Auth: AuthConfig{
-			Mode: strings.ToLower(strings.TrimSpace(os.Getenv("BIFROST_USERGATE_AUTH_MODE"))),
+			Mode:                   strings.ToLower(strings.TrimSpace(os.Getenv("BIFROST_USERGATE_AUTH_MODE"))),
+			PassthroughVirtualKeys: parseEnvBool("BIFROST_USERGATE_PASSTHROUGH_VIRTUAL_KEYS"),
 		},
 		Redis: RedisConfig{
 			ForceCluster: parseEnvBool("BIFROST_USERGATE_REDIS_FORCE_CLUSTER"),
@@ -419,6 +421,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		APIKeyCacheTTLSeconds         int      `json:"api_key_cache_ttl_seconds,omitempty"`
 		APIKeyNegativeCacheTTLSeconds int      `json:"api_key_negative_cache_ttl_seconds,omitempty"`
 		APIKeyPrefix                  string   `json:"api_key_prefix,omitempty"`
+		PassthroughVirtualKeys        bool     `json:"passthrough_virtual_keys,omitempty"`
 	}
 	type redisStorage struct {
 		Addrs                 []string `json:"addrs,omitempty"`
@@ -478,6 +481,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			APIKeyCacheTTLSeconds:         c.Auth.APIKeyCacheTTLSeconds,
 			APIKeyNegativeCacheTTLSeconds: c.Auth.APIKeyNegativeCacheTTLSeconds,
 			APIKeyPrefix:                  c.Auth.APIKeyPrefix,
+			PassthroughVirtualKeys:        c.Auth.PassthroughVirtualKeys,
 		},
 		Redis: redisStorage{
 			Addrs:                 c.Redis.Addrs,
