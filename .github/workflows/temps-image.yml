@@ -3,6 +3,8 @@ name: Temps image (Blacksmith)
 # Builds moondotlab/bifrost from source with transports/Dockerfile.local (the fork's
 # local-module build), adds the Temps BIFROST_URL wrapper layer, and pushes
 # registry.moondotlab.xyz/bifrost/bifrost:<short-sha> and :temps.
+# The mutable :temps tag is polled every 2m by in-cluster Keel on Zeabur OSS
+# to auto-rollout bifrost-1 and bifrost-2 (see deploy/zeabur/README.md).
 
 on:
   workflow_dispatch:

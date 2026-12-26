@@ -1,0 +1,97 @@
+# Official Zeabur Catalog component: keel (v1.2.3)
+# Source: https://oss-catalog.zeabur.com/v3/components/keel.json
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: keel
+  labels:
+    zeabur.com/platform: "true"
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: keel
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: zeabur
+    catalog.zeabur.com/component: keel
+    catalog.zeabur.com/release: keel
+spec:
+  repo: https://keel-hq.github.io/keel/
+  chart: keel
+  version: v1.2.3
+  targetNamespace: keel
+  failurePolicy: abort
+  valuesContent: |
+    image:
+      repository: ghcr.io/keel-hq/keel
+      tag: 0.22.4@sha256:09872633675df8da591fd2c2a7a37fbe8f08e19f9972c8f64a4c1e473876ac05
+      pullPolicy: IfNotPresent
+    helmProvider:
+      enabled: false
+    persistence:
+      enabled: false
+    polling:
+      enabled: true
+      defaultSchedule: "@every 5m"
+    service:
+      enabled: true
+      externalPort: 9300
+      type: ClusterIP
+    podSecurityContext:
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault
+    containerSecurityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    rbac:
+      clusterRole:
+        rules:
+          - apiGroups: [""]
+            resources: ["namespaces", "nodes"]
+            verbs: ["get", "watch", "list"]
+          - apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "watch", "list"]
+          - apiGroups: ["", "extensions", "apps", "batch"]
+            resources:
+              - pods
+              - replicasets
+              - replicationcontrollers
+              - statefulsets
+              - deployments
+              - daemonsets
+              - jobs
+              - cronjobs
+            verbs: ["get", "delete", "watch", "list", "update"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keel-webhook
+  namespace: keel
+spec:
+  podSelector:
+    matchLabels:
+      app: keel
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: builder-system
+        - podSelector: {}
+      ports:
+        - port: 9300
+          protocol: TCP
