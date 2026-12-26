@@ -77,6 +77,52 @@ spec:
                 secretKeyRef:
                   name: redis-secret
                   key: REDIS_PASSWORD
+            - name: BIFROST_USERGATE_ENABLED
+              value: "true"
+            - name: BIFROST_USERGATE_AUTH_MODE
+              value: "both"
+            - name: BIFROST_USERGATE_API_KEY_PREFIX
+              value: "sk-ug-"
+            - name: BIFROST_USERGATE_PASSTHROUGH_VIRTUAL_KEYS
+              value: "true"
+            - name: BIFROST_USERGATE_JWT_PUBLIC_KEY_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: usergate-secret
+                  key: JWT_PUBLIC_KEY_PEM
+            - name: BIFROST_USERGATE_REDIS_ADDRS
+              value: "redis.bifrost.svc:6379"
+            - name: BIFROST_USERGATE_REDIS_KEY_PREFIX
+              value: "ug"
+            - name: BIFROST_USERGATE_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-secret
+                  key: REDIS_PASSWORD
+            - name: BIFROST_USERGATE_DEFAULT_RPM
+              value: "60"
+            - name: BIFROST_USERGATE_DEFAULT_TPM
+              value: "100000"
+            - name: BIFROST_USERGATE_DEFAULT_RESERVE_MICROS
+              value: "50000"
+            - name: BIFROST_USERGATE_ENFORCE_BALANCE
+              value: "true"
+            - name: BIFROST_USERGATE_CLICKHOUSE_ADDRS
+              value: "clickhouse.bifrost.svc:9000"
+            - name: BIFROST_USERGATE_CLICKHOUSE_DATABASE
+              value: "bifrost"
+            - name: BIFROST_USERGATE_CLICKHOUSE_TABLE
+              value: "user_usage_events"
+            - name: BIFROST_USERGATE_CLICKHOUSE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-secret
+                  key: CLICKHOUSE_USER
+            - name: BIFROST_USERGATE_CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-secret
+                  key: CLICKHOUSE_PASSWORD
           envFrom:
             - secretRef:
                 name: bifrost-2-env
