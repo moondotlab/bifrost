@@ -15,12 +15,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
 // ErrUnauthorized is returned when a request lacks valid credentials or the user is disabled.
 var ErrUnauthorized = errors.New("usergate: unauthorized")
+
+// Sentinel errors returned by usergate admin operations.
+var (
+	ErrInvalidUserID         = errors.New("usergate: invalid user_id")
+	ErrInvalidAPIKeyHash     = errors.New("usergate: invalid api key hash")
+	ErrAdminStoreUnavailable = errors.New("usergate: admin store unavailable")
+)
 
 // UserIdentity holds the compact per-user auth and quota attributes resolved for a request.
 type UserIdentity struct {
@@ -30,6 +38,7 @@ type UserIdentity struct {
 	TPM           int64    `json:"tpm,omitempty"`
 	ReserveMicros int64    `json:"reserve_micros,omitempty"`
 	AllowedModels []string `json:"allowed_models,omitempty"`
+	AllowedRelays []string `json:"allowed_relays,omitempty"`
 	Disabled      bool     `json:"disabled,omitempty"`
 }
 
@@ -58,6 +67,7 @@ type defaultJWTClaims struct {
 	TPM           int64    `json:"tpm,omitempty"`
 	ReserveMicros int64    `json:"reserve_micros,omitempty"`
 	AllowedModels []string `json:"allowed_models,omitempty"`
+	AllowedRelays []string `json:"allowed_relays,omitempty"`
 	Disabled      bool     `json:"disabled,omitempty"`
 }
 
@@ -205,6 +215,19 @@ func (a *Authenticator) Close() {
 	}
 }
 
+// InvalidateAPIKeyHash removes a key hash from the local L1 API key cache.
+// It is a safe no-op when API key caching is disabled or the hash is invalid.
+func (a *Authenticator) InvalidateAPIKeyHash(keyHashHex string) {
+	if a == nil || a.apiKeyCache == nil || ValidateAPIKeyHash(keyHashHex) != nil {
+		return
+	}
+	var keySum [sha256.Size]byte
+	if _, err := hex.Decode(keySum[:], []byte(keyHashHex)); err != nil {
+		return
+	}
+	a.apiKeyCache.Delete(keySum)
+}
+
 func methodsForPublicKey(parsed any) []string {
 	switch parsed.(type) {
 	case *rsa.PublicKey:
@@ -278,6 +301,35 @@ func parseAllPublicKeysPEM(pemBytes []byte) ([]any, []string, error) {
 // so every user's keys are guaranteed to land on a single hash slot.
 func isValidUserID(userID string) bool {
 	return userID != "" && !strings.ContainsAny(userID, "{}")
+}
+
+// ValidateUserID checks that userID is safe for Redis Cluster hash tags, HTTP paths,
+// and admin storage: non-empty, <= 128 bytes, no '{'/'}', no whitespace, and no ASCII
+// control characters.
+func ValidateUserID(userID string) error {
+	if userID == "" || len(userID) > 128 {
+		return ErrInvalidUserID
+	}
+	for _, r := range userID {
+		if r == '{' || r == '}' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return ErrInvalidUserID
+		}
+	}
+	return nil
+}
+
+// ValidateAPIKeyHash checks that keyHashHex is a 64-character lowercase hex SHA-256 digest.
+func ValidateAPIKeyHash(keyHashHex string) error {
+	if len(keyHashHex) != sha256.Size*2 {
+		return ErrInvalidAPIKeyHash
+	}
+	for i := 0; i < len(keyHashHex); i++ {
+		c := keyHashHex[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ErrInvalidAPIKeyHash
+		}
+	}
+	return nil
 }
 
 // Authenticate extracts and verifies a credential from HTTP headers.
@@ -513,6 +565,7 @@ func (a *Authenticator) verifyJWT(tokenStr string) (*UserIdentity, error) {
 			UserID:        claims.Subject,
 			Tier:          claims.Tier,
 			AllowedModels: claims.AllowedModels,
+			AllowedRelays: claims.AllowedRelays,
 		}
 		if claims.RPM > 0 {
 			id.RPM = claims.RPM
@@ -545,6 +598,7 @@ func (a *Authenticator) verifyJWT(tokenStr string) (*UserIdentity, error) {
 		RPM:           claimInt64(claims, a.cfg.ClaimRPM),
 		TPM:           claimInt64(claims, a.cfg.ClaimTPM),
 		AllowedModels: claimStringSlice(claims, a.cfg.ClaimAllowedModels),
+		AllowedRelays: claimStringSlice(claims, "allowed_relays"),
 	}
 	if rm := claimInt64(claims, "reserve_micros"); rm > 0 {
 		id.ReserveMicros = rm
@@ -706,6 +760,20 @@ func IsModelAllowed(allowed []string, model string) bool {
 			if strings.HasPrefix(model, prefix) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// IsRelayAllowed reports whether relayName is permitted by the user's relay grants.
+// Relays are deny-by-default: an empty allowlist or empty relayName is denied.
+func IsRelayAllowed(allowed []string, relayName string) bool {
+	if len(allowed) == 0 || relayName == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		if entry == "*" || entry == relayName {
+			return true
 		}
 	}
 	return false

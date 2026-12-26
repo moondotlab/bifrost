@@ -3269,6 +3269,13 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		}
 		return p
 	})
+	userGateHandler := handlers.NewUserGateHandler(func() handlers.UserGateAdmin {
+		p, err := lib.FindPluginAs[*usergate.UserGatePlugin](s.Config, usergate.PluginName)
+		if err != nil || p == nil {
+			return nil
+		}
+		return p
+	})
 	// Websocket handler needs to go below UI handler
 	logger.Debug("initializing websocket server")
 	if s.WebSocketHandler == nil {
@@ -3434,6 +3441,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	}
 	s.skillsServingHandler = skillsServingHandler
 	cacheHandler.RegisterRoutes(s.Router, middlewares...)
+	userGateHandler.RegisterRoutes(s.Router, middlewares...)
 	if featureFlagsHandler != nil {
 		featureFlagsHandler.RegisterRoutes(s.Router, middlewares...)
 	}
