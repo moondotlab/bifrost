@@ -6,6 +6,7 @@ metadata:
   labels:
     app: bifrost-1
     app.kubernetes.io/name: bifrost-1
+    app.kubernetes.io/component: gateway
     app.kubernetes.io/part-of: bifrost
     zeabur.com/service: bifrost-1
   annotations:
@@ -29,10 +30,11 @@ spec:
       labels:
         app: bifrost-1
         app.kubernetes.io/name: bifrost-1
+        app.kubernetes.io/component: gateway
         app.kubernetes.io/part-of: bifrost
         zeabur.com/service: bifrost-1
     spec:
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -57,9 +59,31 @@ spec:
         - name: bifrost
           image: registry.moondotlab.xyz/bifrost/bifrost:temps
           imagePullPolicy: Always
+          env:
+            - name: GOGC
+              value: "200"
+            - name: GOMEMLIMIT
+              value: "3600MiB"
+            - name: BIFROST_PRE_SHUTDOWN_DELAY_SECONDS
+              value: "15"
+            - name: BIFROST_TELEMETRY_LOW_CARDINALITY
+              value: "true"
+            - name: BIFROST_KVSTORE_REDIS_ADDRS
+              value: "redis.bifrost.svc:6379"
+            - name: BIFROST_KVSTORE_REDIS_PREFIX
+              value: "bifrost:kv:"
+            - name: BIFROST_KVSTORE_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-secret
+                  key: REDIS_PASSWORD
           envFrom:
             - secretRef:
                 name: bifrost-1-env
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 15"]
           ports:
             - containerPort: 8080
               name: http
@@ -73,7 +97,7 @@ spec:
               memory: 4Gi
           startupProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: 8080
               scheme: HTTP
             periodSeconds: 5
@@ -81,7 +105,7 @@ spec:
             failureThreshold: 24
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: 8080
               scheme: HTTP
             periodSeconds: 10
@@ -89,11 +113,11 @@ spec:
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /health
+              path: /livez
               port: 8080
               scheme: HTTP
-            periodSeconds: 30
-            timeoutSeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 3
             failureThreshold: 3
           volumeMounts:
             - mountPath: /app/data

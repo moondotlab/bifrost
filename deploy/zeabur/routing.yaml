@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: bifrost
+  namespace: bifrost
+  labels:
+    app.kubernetes.io/name: bifrost
+    app.kubernetes.io/component: gateway
+    app.kubernetes.io/part-of: bifrost
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bifrost-1
+  namespace: bifrost
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: bifrost-1.nextsociable.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: bifrost
+                port:
+                  number: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bifrost
+  namespace: bifrost
+  labels:
+    app.kubernetes.io/name: bifrost
+    app.kubernetes.io/component: gateway
+    app.kubernetes.io/part-of: bifrost
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: gateway
