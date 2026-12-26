@@ -35,27 +35,30 @@ No public TCP 6443 exposure and no cluster credentials in GitHub Secrets are req
 - `deploy/temps/config.json` is baked into the image at `/etc/bifrost/config.json`. At startup, `/entrypoint-temps.sh` copies it to `/app/data/config.json` and substitutes `BIFROST_URL` (`https://bifrost-1.nextsociable.com` or `https://bifrost-2.nextsociable.com`, sourced from `secret/bifrost-{1,2}-env`).
 - Legacy `secret/bifrost-1-config` and `secret/bifrost-2-config` are no longer used and have been removed.
 
-### Enabling `plugins/usergate` Later
+### Embedded `plugins/usergate` (Dual-Mode Active)
 
-`BIFROST_USERGATE_ENABLED` is intentionally left **off** while live callers authenticate with `x-bf-vk` Virtual Keys (`usergate` enforces JWT or `sk-ug-` API keys on non-bypass paths and rejects legacy keys with `401`). Once callers are migrated, add the following env vars to `bifrost-{1,2}.yaml` (and a JWT public key Secret if using JWT):
+`plugins/usergate` is **enabled** in dual-mode (`BIFROST_USERGATE_ENABLED=true`, `BIFROST_USERGATE_AUTH_MODE=both`, `BIFROST_USERGATE_PASSTHROUGH_VIRTUAL_KEYS=true`):
 
-```yaml
-- name: BIFROST_USERGATE_ENABLED
-  value: "true"
-- name: BIFROST_USERGATE_AUTH_MODE
-  value: "both"
-- name: BIFROST_USERGATE_REDIS_ADDRS
-  value: "redis.bifrost.svc:6379"
-- name: BIFROST_USERGATE_REDIS_KEY_PREFIX
-  value: "ug"
-- name: BIFROST_USERGATE_REDIS_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: redis-secret
-      key: REDIS_PASSWORD
-- name: BIFROST_USERGATE_CLICKHOUSE_ADDRS
-  value: "clickhouse.bifrost.svc:9000"
+- **New users (JWT or `sk-ug-...` API keys)**: authenticated by `usergate` with atomic per-user Redis Lua RPM/TPM limits, reserve/settle billing (`enforce_balance=true`), and async ClickHouse usage events (`bifrost.user_usage_events`).
+- **Legacy callers (`x-bf-vk` / `sk-bf-...`)**: transparently passed through (`0 allocs/op`) to `plugins/governance` so `kavobot-official-gateway/1.0` keeps running with zero interruption. Smuggling `x-bf-vk` alongside a `sk-ug-` key is blocked from bypassing `usergate`.
+- **JWT keys**: `secret/usergate-secret` (`JWT_PUBLIC_KEY_PEM`, mounted by gateways) holds the ES256 public key; `secret/usergate-jwt-signing-key` (`JWT_PRIVATE_KEY_PEM`) holds the initial signing key. Swap `JWT_PUBLIC_KEY_PEM` when wiring your production IdP.
+
+#### Provisioning a User Key & Balance in Redis
+
+```sh
+# Top up $10.00 (10,000,000 micro-dollars)
+kubectl -n bifrost exec deploy/redis -- sh -c \
+  'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli INCRBY "ug:{u_123}:bal" 10000000'
+
+# Register a sk-ug- API key (store lowercase hex SHA-256 only, never plaintext)
+KEY_HASH=$(printf '%s' 'sk-ug-your-raw-key' | sha256sum | awk '{print $1}')
+kubectl -n bifrost exec deploy/redis -- sh -c \
+  "REDISCLI_AUTH=\"\$REDIS_PASSWORD\" redis-cli SET \"ug:apikey:${KEY_HASH}\" '{\"user_id\":\"u_123\",\"tier\":\"pro\",\"rpm\":60,\"tpm\":100000,\"allowed_models\":[\"*\"]}'"
 ```
+
+#### Completing Migration to Strict `usergate`
+
+Once all legacy `x-bf-vk` / `sk-bf-...` callers migrate to JWT or `sk-ug-...`, set `BIFROST_USERGATE_PASSTHROUGH_VIRTUAL_KEYS: "false"` in `bifrost-1.yaml` and `bifrost-2.yaml`.
 
 ## Files
 
